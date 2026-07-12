@@ -409,7 +409,7 @@ impl From<f64> for Literal {
 impl From<Boolean> for Literal {
     #[inline]
     fn from(value: Boolean) -> Self {
-        Self::new_typed_literal(value.to_string(), xsd::BOOLEAN)
+        bool::from(value).into()
     }
 }
 
