@@ -39,10 +39,7 @@ fn sparql10_w3c_query_evaluation_testsuite() -> Result<()> {
 fn sparql11_query_w3c_evaluation_testsuite() -> Result<()> {
     check_testsuite(
         "https://w3c.github.io/rdf-tests/sparql/sparql11/manifest-sparql11-query.ttl",
-        &[
-            // xsd:string cast is using xsd:double canonical serialization
-            "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/cast/manifest#cast-string",
-        ],
+        &[],
     )
 }
 
@@ -91,7 +88,6 @@ fn sparql11_tsv_w3c_evaluation_testsuite() -> Result<()> {
 fn sparql12_w3c_testsuite() -> Result<()> {
     check_testsuite(
         "https://w3c.github.io/rdf-tests/sparql/sparql12/manifest.ttl",
-        &[
-        ],
+        &[],
     )
 }

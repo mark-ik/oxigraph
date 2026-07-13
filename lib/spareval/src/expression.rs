@@ -1395,15 +1395,80 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
 
                 match function_name.as_ref() {
                     xsd::STRING => {
-                        cast_fn!(|t: ExpressionTerm| Some(ExpressionTerm::StringLiteral(
-                            match t.into() {
-                                Term::NamedNode(term) => term.into_string(),
-                                Term::BlankNode(_) => return None,
-                                Term::Literal(term) => term.destruct().0,
+                        cast_fn!(
+                            |t: ExpressionTerm| Some(ExpressionTerm::StringLiteral(match t {
+                                ExpressionTerm::NamedNode(term) => term.into_string(),
+                                ExpressionTerm::BlankNode(_) => return None,
+                                ExpressionTerm::StringLiteral(value)
+                                | ExpressionTerm::LangStringLiteral { value, .. }
+                                | ExpressionTerm::OtherTypedLiteral { value, .. } => value,
                                 #[cfg(feature = "sparql-12")]
-                                Term::Triple(_) => return None,
-                            }
-                        )))
+                                ExpressionTerm::DirLangStringLiteral { value, .. } => value,
+                                ExpressionTerm::BooleanLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                // TODO: avoid the intermediate allocation
+                                ExpressionTerm::IntegerLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                ExpressionTerm::DecimalLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                ExpressionTerm::FloatLiteral(value) => {
+                                    // TODO: -0
+                                    if Float::from(0.000_001) <= value.abs()
+                                        && value.abs() < Float::from(1_000_000.)
+                                        || Float::from(-0.) <= value && value <= Float::from(0.)
+                                    {
+                                        f32::from(value).to_string()
+                                    } else {
+                                        Literal::from(value).destruct().0
+                                    }
+                                }
+                                ExpressionTerm::DoubleLiteral(value) => {
+                                    // TODO: -0
+                                    if Double::from(0.000_001) <= value.abs()
+                                        && value.abs() < Double::from(1_000_000.)
+                                        || Double::from(-0.) <= value && value <= Double::from(0.)
+                                    {
+                                        f64::from(value).to_string()
+                                    } else {
+                                        Literal::from(value).destruct().0
+                                    }
+                                }
+                                ExpressionTerm::DateTimeLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "sep-0002")]
+                                ExpressionTerm::DateLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "sep-0002")]
+                                ExpressionTerm::TimeLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "calendar-ext")]
+                                ExpressionTerm::GYearLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "calendar-ext")]
+                                ExpressionTerm::GYearMonthLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "calendar-ext")]
+                                ExpressionTerm::GMonthLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "calendar-ext")]
+                                ExpressionTerm::GMonthDayLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "calendar-ext")]
+                                ExpressionTerm::GDayLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "sep-0002")]
+                                ExpressionTerm::DurationLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "sep-0002")]
+                                ExpressionTerm::YearMonthDurationLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "sep-0002")]
+                                ExpressionTerm::DayTimeDurationLiteral(value) =>
+                                    Literal::from(value).destruct().0,
+                                #[cfg(feature = "sparql-12")]
+                                ExpressionTerm::Triple(_) => return None,
+                            }))
+                        )
                     }
                     xsd::BOOLEAN => {
                         cast_fn!(|t: ExpressionTerm| Some(ExpressionTerm::BooleanLiteral(

@@ -60,6 +60,7 @@
     :minus_in_graph
     :zero_length_path_in_join
     :limit_in_optional
+    :xsd_string_cast
     ) .
 
 :eq_dirLangString rdf:type mf:QueryEvaluationTest ;
@@ -319,3 +320,8 @@
     mf:name "LIMIT in a sub-query of OPTIONAL is applied before the join" ;
     mf:action [ qt:query <limit_in_optional.rq> ; qt:data <limit_in_optional.ttl> ] ;
     mf:result <limit_in_optional.srj> .
+
+:xsd_string_cast rdf:type mf:QueryEvaluationTest ;
+    mf:name "xsd:string cast edge case testing" ;
+    mf:action [ qt:query <xsd_string_cast.rq> ] ;
+    mf:result  <xsd_string_cast.srx> .
