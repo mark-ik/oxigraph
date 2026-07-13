@@ -890,7 +890,12 @@ impl PreparedDeleteInsertUpdate<'_> {
             .evaluator
             .simple_evaluator(dataset, self.dataset, &self.base_iri, false)?
             .evaluate_select(&pattern, []);
-        Ok(DeleteInsertIter::new(solutions?, self.delete, self.insert))
+        Ok(DeleteInsertIter::new(
+            solutions?,
+            self.delete,
+            self.insert,
+            self.evaluator.without_optimizations,
+        ))
     }
 }
 
