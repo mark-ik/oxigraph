@@ -1369,34 +1369,36 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     })
                     .collect::<Result<Vec<_>, QueryEvaluationError>>()?;
                 Rc::new(move |from| {
-                    let mut values = match child(from).collect::<Result<Vec<_>, _>>() {
+                    let mut tuples_and_sort_keys = match child(from)
+                        .map(|tuple| {
+                            let tuple = tuple?;
+                            let sort_key = by
+                                .iter()
+                                .map(|comp| match comp {
+                                    ComparatorFunction::Asc(expression)
+                                    | ComparatorFunction::Desc(expression) => expression(&tuple),
+                                })
+                                .collect::<Vec<_>>();
+                            Ok((tuple, sort_key))
+                        })
+                        .collect::<Result<Vec<_>, QueryEvaluationError>>()
+                    {
                         Ok(values) => values,
                         Err(error) => return Box::new(once(Err(error))),
                     };
-                    values.sort_unstable_by(|a, b| {
-                        for comp in &by {
-                            match comp {
-                                ComparatorFunction::Asc(expression) => {
-                                    match cmp_terms(expression(a).as_ref(), expression(b).as_ref())
-                                    {
-                                        Ordering::Greater => return Ordering::Greater,
-                                        Ordering::Less => return Ordering::Less,
-                                        Ordering::Equal => (),
-                                    }
-                                }
-                                ComparatorFunction::Desc(expression) => {
-                                    match cmp_terms(expression(a).as_ref(), expression(b).as_ref())
-                                    {
-                                        Ordering::Greater => return Ordering::Less,
-                                        Ordering::Less => return Ordering::Greater,
-                                        Ordering::Equal => (),
-                                    }
-                                }
+                    tuples_and_sort_keys.sort_unstable_by(|(_, a), (_, b)| {
+                        for (comp, (a, b)) in by.iter().zip(a.iter().zip(b)) {
+                            let ordering = cmp_terms(a.as_ref(), b.as_ref());
+                            if ordering != Ordering::Equal {
+                                return match comp {
+                                    ComparatorFunction::Asc(_) => ordering,
+                                    ComparatorFunction::Desc(_) => ordering.reverse(),
+                                };
                             }
                         }
                         Ordering::Equal
                     });
-                    Box::new(values.into_iter().map(Ok))
+                    Box::new(tuples_and_sort_keys.into_iter().map(|(tuple, _)| Ok(tuple)))
                 })
             }
             GraphPattern::Distinct { inner } => {
