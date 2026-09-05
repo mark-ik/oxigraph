@@ -62,6 +62,9 @@
     :limit_in_optional
     :xsd_string_cast
     :is_numeric_derived_integer_range
+    :merged_default_graph
+    :merged_default_graph_join
+    :merged_default_graph_update
     ) .
 
 :eq_dirLangString rdf:type mf:QueryEvaluationTest ;
@@ -331,3 +334,24 @@
     mf:name "isNumeric is false for a derived integer type outside its range" ;
     mf:action [ qt:query <is_numeric_derived_integer_range.rq> ] ;
     mf:result <is_numeric_derived_integer_range.srx> .
+
+:merged_default_graph rdf:type mf:QueryEvaluationTest ;
+    mf:name "Merged default graphs deduplicate triples, not projected values" ;
+    mf:action [ qt:query <merged_default_graph.rq> ] ;
+    mf:result <merged_default_graph.srj> .
+
+:merged_default_graph_join rdf:type mf:QueryEvaluationTest ;
+    mf:name "Merged default graphs preserve duplicate join solutions after projection" ;
+    mf:action [ qt:query <merged_default_graph_join.rq> ] ;
+    mf:result <merged_default_graph_join.srj> .
+
+:merged_default_graph_update rdf:type mf:UpdateEvaluationTest ;
+    mf:name "USING merges shared triples before computing an inserted aggregate" ;
+    mf:action [
+        ut:request <merged_default_graph.ru> ;
+        ut:graphData <merged_graph_1.ttl>, <merged_graph_2.ttl>
+    ] ;
+    mf:result [
+        ut:data <merged_default_graph_update.ttl> ;
+        ut:graphData <merged_graph_1.ttl>, <merged_graph_2.ttl>
+    ] .

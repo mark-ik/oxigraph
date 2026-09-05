@@ -73,6 +73,9 @@
 ### Changed
 - RocksDB backend: fixes some transactions where reading-your-own-writes was not working correctly.
 
+### Fixed
+- SPARQL: avoid counting shared triples multiple times when merging default graphs with `FROM`, `USING`, or the union-default-graph option. RocksDB-backed stores use their ordered indexes to perform this merge without retaining all matched triples.
+
 
 # [0.5.7] - 2026-04-19
 
