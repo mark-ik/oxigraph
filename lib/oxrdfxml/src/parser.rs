@@ -890,6 +890,9 @@ impl<R> InternalRdfXmlParser<R> {
                 if let Some(text_buffer) = self.text_buffer.take() {
                     self.parse_text_event(text_buffer)?;
                 }
+                if !matches!(self.state.as_slice(), &[RdfXmlState::Doc { .. }]) {
+                    return Err(RdfXmlSyntaxError::msg("Unexpected end of file").into());
+                }
                 Ok(())
             }
         }
