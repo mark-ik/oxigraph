@@ -35,6 +35,7 @@
     :nested_optional_for_loop
     :nested_optional_bind_from_input
     :lateral_subquery_input_bindings
+    :lateral_zero_length_path
     ) .
 
 
@@ -173,3 +174,8 @@
     mf:name "Nested OPTIONAL with a conflicting BIND from input is not converted to a for loop" ;
     mf:action <nested_optional_bind_from_input_input.rq> ;
     mf:result <nested_optional_bind_from_input_output.rq> .
+
+:lateral_zero_length_path rdf:type ox:QueryOptimizationTest ;
+    mf:name "Zero-length path is not converted to LATERAL with a bound endpoint" ;
+    mf:action <lateral_zero_length_path_input.rq> ;
+    mf:result <lateral_zero_length_path_output.rq> .
