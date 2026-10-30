@@ -61,6 +61,7 @@
     :zero_length_path_in_join
     :limit_in_optional
     :xsd_string_cast
+    :is_numeric_derived_integer_range
     ) .
 
 :eq_dirLangString rdf:type mf:QueryEvaluationTest ;
@@ -325,3 +326,8 @@
     mf:name "xsd:string cast edge case testing" ;
     mf:action [ qt:query <xsd_string_cast.rq> ] ;
     mf:result  <xsd_string_cast.srx> .
+
+:is_numeric_derived_integer_range rdf:type mf:QueryEvaluationTest ;
+    mf:name "isNumeric is false for a derived integer type outside its range" ;
+    mf:action [ qt:query <is_numeric_derived_integer_range.rq> ] ;
+    mf:result <is_numeric_derived_integer_range.srx> .
