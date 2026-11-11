@@ -65,6 +65,7 @@
     :merged_default_graph
     :merged_default_graph_join
     :merged_default_graph_update
+    :count_skips_errors
     ) .
 
 :eq_dirLangString rdf:type mf:QueryEvaluationTest ;
@@ -355,3 +356,8 @@
         ut:data <merged_default_graph_update.ttl> ;
         ut:graphData <merged_graph_1.ttl>, <merged_graph_2.ttl>
     ] .
+
+:count_skips_errors rdf:type mf:QueryEvaluationTest ;
+    mf:name "COUNT of an expression skips the solutions where the expression is an error" ;
+    mf:action [ qt:query <count_skips_errors.rq> ] ;
+    mf:result <count_skips_errors.srx> .
