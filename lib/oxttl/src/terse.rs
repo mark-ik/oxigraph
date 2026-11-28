@@ -43,13 +43,17 @@ impl RuleRecognizer for TriGRecognizer {
     type Context = TriGRecognizerContext;
 
     fn error_recovery_state(mut self) -> Self {
-        self.stack.clear();
         self.cur_subject.clear();
         self.cur_predicate.clear();
         self.cur_object.clear();
         #[cfg(feature = "rdf-12")]
         self.cur_reifier.clear();
-        self.cur_graph = GraphName::DefaultGraph;
+        let graph_end = self
+            .stack
+            .iter()
+            .rposition(|state| matches!(state, TriGState::WrappedGraphPossibleEnd));
+        self.stack.truncate(graph_end.map_or(0, |index| index + 1));
+        self.stack.push(TriGState::RecoverStatement);
         self
     }
 
@@ -63,7 +67,12 @@ impl RuleRecognizer for TriGRecognizer {
         let TokenOrLineJump::Token(token) = token else {
             return self;
         };
-        if let Some(rule) = self.stack.pop() {
+        let boundary = if let N3Token::Punctuation(punctuation @ ("." | "}")) = token {
+            Some(punctuation)
+        } else {
+            None
+        };
+        let mut this = if let Some(rule) = self.stack.pop() {
             match rule {
                 // [1] 	trigDoc 	::= 	(directive | block)*
                 // [2] 	block 	::= 	triplesOrGraph | wrappedGraph | triples2 | ("GRAPH" labelOrSubject wrappedGraph)
@@ -354,6 +363,8 @@ impl RuleRecognizer for TriGRecognizer {
                             self
                         }
                         _ => {
+                            self.stack.push(TriGState::WrappedGraphPossibleEnd);
+                            self.stack.push(TriGState::Triples);
                             errors.push(
                                 "A '}' or a '.' is expected at the end of a graph block".into(),
                             );
@@ -365,6 +376,10 @@ impl RuleRecognizer for TriGRecognizer {
                             )
                         }
                     }
+                }
+                TriGState::RecoverStatement => {
+                    self.stack.push(TriGState::RecoverStatement);
+                    self
                 }
                 // [16] triples 	::= 	(subject predicateObjectList) | (blankNodePropertyList predicateObjectList?) | (reifiedTriple predicateObjectList?)
                 // [20] 	subject 	::= 	iri | BlankNode | collection
@@ -595,7 +610,6 @@ impl RuleRecognizer for TriGRecognizer {
                         self
                     } else {
                         self.error(errors, "Annotations should end with '|}'")
-                            .recognize_next(TokenOrLineJump::Token(token), context, results, errors)
                     }
                 }
                 // [19] 	verb 	::= 	predicate | 'a'
@@ -846,55 +860,41 @@ impl RuleRecognizer for TriGRecognizer {
                         self.recognize_next(TokenOrLineJump::Token(token), context, results, errors)
                     }
                 },
-                TriGState::LiteralExpectDatatype { value, emit } => match token {
-                    N3Token::IriRef(datatype) => {
-                        if !self.lenient && datatype == rdf::LANG_STRING.as_str() {
-                            errors.push("The datatype of a literal without a language tag must not be rdf:langString".into());
+                TriGState::LiteralExpectDatatype { value, emit } => {
+                    let datatype = match token {
+                        N3Token::IriRef(datatype) => Ok(NamedNode::new_unchecked(datatype)),
+                        N3Token::PrefixedName {
+                            prefix,
+                            local,
+                            might_be_invalid_iri,
+                        } => resolve_local_name(
+                            prefix,
+                            &local,
+                            might_be_invalid_iri,
+                            &context.prefixes,
+                        )
+                        .map_err(RuleRecognizerError::from),
+                        _ => Err("Expecting a datatype IRI after ^^, found TOKEN".into()),
+                    };
+                    let literal = datatype.and_then(|datatype| {
+                        if self.lenient {
+                            Ok(Literal::new_typed_literal(value, datatype))
+                        } else {
+                            Literal::try_new_typed_literal(value, datatype)
+                                .map_err(|e| e.to_string().into())
                         }
-                        #[cfg(feature = "rdf-12")]
-                        if !self.lenient && datatype == rdf::DIR_LANG_STRING.as_str() {
-                            errors.push("The datatype of a literal without a base direction must not be rdf:dirLangString".into());
-                        }
-                        self.cur_object.push(
-                            Literal::new_typed_literal(value, NamedNode::new_unchecked(datatype))
-                                .into(),
-                        );
-                        if emit {
-                            self.emit_quad(results);
-                        }
-                        self
-                    }
-                    N3Token::PrefixedName {
-                        prefix,
-                        local,
-                        might_be_invalid_iri,
-                    } => match resolve_local_name(
-                        prefix,
-                        &local,
-                        might_be_invalid_iri,
-                        &context.prefixes,
-                    ) {
-                        Ok(t) => {
-                            if !self.lenient && t == rdf::LANG_STRING {
-                                errors.push("The datatype of a literal without a language tag must not be rdf:langString".into());
-                            }
-                            #[cfg(feature = "rdf-12")]
-                            if !self.lenient && t == rdf::DIR_LANG_STRING {
-                                errors.push("The datatype of a literal without a base direction must not be rdf:dirLangString".into());
-                            }
-                            self.cur_object
-                                .push(Literal::new_typed_literal(value, t).into());
+                    });
+                    match literal {
+                        Ok(literal) => {
+                            self.cur_object.push(literal.into());
                             if emit {
                                 self.emit_quad(results);
                             }
                             self
                         }
                         Err(e) => self.error(errors, e),
-                    },
-                    _ => self
-                        .error(errors, "Expecting a datatype IRI after ^^, found TOKEN")
-                        .recognize_next(TokenOrLineJump::Token(token), context, results, errors),
-                },
+                    }
+                }
                 // [29] reifiedTriple 	::= 	'<<' rtSubject verb rtObject reifier? '>>'
                 #[cfg(feature = "rdf-12")]
                 TriGState::SubjectReifiedTripleEnd => {
@@ -905,12 +905,6 @@ impl RuleRecognizer for TriGRecognizer {
                         self.error(
                             errors,
                             "Expecting '>>' to close a reified triple, found TOKEN",
-                        )
-                        .recognize_next(
-                            TokenOrLineJump::Token(token),
-                            context,
-                            results,
-                            errors,
                         )
                     }
                 }
@@ -926,12 +920,6 @@ impl RuleRecognizer for TriGRecognizer {
                         self.error(
                             errors,
                             "Expecting '>>' to close a reified triple, found TOKEN",
-                        )
-                        .recognize_next(
-                            TokenOrLineJump::Token(token),
-                            context,
-                            results,
-                            errors,
                         )
                     }
                 }
@@ -952,12 +940,6 @@ impl RuleRecognizer for TriGRecognizer {
                         self.error(
                             errors,
                             "Expecting ')>>' to close a triple term, found TOKEN",
-                        )
-                        .recognize_next(
-                            TokenOrLineJump::Token(token),
-                            context,
-                            results,
-                            errors,
                         )
                     }
                 }
@@ -1201,13 +1183,27 @@ impl RuleRecognizer for TriGRecognizer {
                     }
                 }
             }
-        } else if token == N3Token::Punctuation(".") || token == N3Token::Punctuation("}") {
-            // TODO: be smarter depending if we are in '{' or not
-            self.stack.push(TriGState::TriGDoc);
-            self
         } else {
             self
+        };
+        // The token that exposed the error may also end the statement.
+        let Some(boundary) = boundary else {
+            return this;
+        };
+        if !matches!(this.stack.last(), Some(TriGState::RecoverStatement)) {
+            return this;
         }
+        this.stack.pop();
+        if this.stack.is_empty() {
+            this.stack.push(TriGState::TriGDoc);
+            return this;
+        }
+        this.recognize_next(
+            TokenOrLineJump::Token(N3Token::Punctuation(boundary)),
+            context,
+            results,
+            errors,
+        )
     }
 
     fn recognize_end(
@@ -1217,7 +1213,7 @@ impl RuleRecognizer for TriGRecognizer {
         errors: &mut Vec<RuleRecognizerError>,
     ) {
         match &*self.stack {
-            [] | [TriGState::TriGDoc] => {
+            [] | [TriGState::TriGDoc | TriGState::RecoverStatement] => {
                 debug_assert!(
                     self.cur_subject.is_empty(),
                     "The cur_subject stack must be empty if the state stack is empty"
@@ -1284,17 +1280,12 @@ impl TriGRecognizer {
 
     #[must_use]
     fn error(
-        mut self,
+        self,
         errors: &mut Vec<RuleRecognizerError>,
         msg: impl Into<RuleRecognizerError>,
     ) -> Self {
         errors.push(msg.into());
-        self.stack.clear();
-        self.cur_subject.clear();
-        self.cur_predicate.clear();
-        self.cur_object.clear();
-        self.cur_graph = GraphName::DefaultGraph;
-        self
+        self.error_recovery_state()
     }
 
     /// A triple term only nests in the object of another one, so the open ones are on top of the stack.
@@ -1340,6 +1331,7 @@ enum TriGState {
     },
     WrappedGraph,
     WrappedGraphPossibleEnd,
+    RecoverStatement,
     GraphName,
     GraphNameAnonEnd,
     Triples,

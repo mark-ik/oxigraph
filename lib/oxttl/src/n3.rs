@@ -862,6 +862,7 @@ struct N3Recognizer {
     terms: Vec<N3Term>,
     predicates: Vec<Predicate>,
     contexts: Vec<BlankNode>,
+    lenient: bool,
 }
 
 struct N3RecognizerContext {
@@ -875,10 +876,36 @@ impl RuleRecognizer for N3Recognizer {
     type Context = N3RecognizerContext;
 
     fn error_recovery_state(mut self) -> Self {
-        self.stack.clear();
-        self.terms.clear();
-        self.predicates.clear();
-        self.contexts.clear();
+        // Keep the enclosing formula and the part of the outer statement that opened it.
+        while let Some(state) = self.stack.pop() {
+            match state {
+                N3State::FormulaContent => {
+                    self.stack.push(state);
+                    break;
+                }
+                N3State::FormulaContentExpectDot {
+                    terms_len,
+                    predicates_len,
+                } => {
+                    self.terms.truncate(terms_len);
+                    self.predicates.truncate(predicates_len);
+                    self.stack.push(N3State::FormulaContent);
+                    break;
+                }
+                N3State::RecoverStatement { .. } => {
+                    self.stack.push(state);
+                    return self;
+                }
+                _ => {}
+            }
+        }
+        if self.stack.is_empty() {
+            self.terms.clear();
+            self.predicates.clear();
+            self.contexts.clear();
+        }
+        self.stack
+            .push(N3State::RecoverStatement { nested_formulas: 0 });
         self
     }
 
@@ -914,18 +941,18 @@ impl RuleRecognizer for N3Recognizer {
                             return self;
                         }
                         N3Token::LangTag {
-                            language: "prefix", #[cfg(
-                            feature = "rdf-12"
-                        )] direction: None
+                            language: "prefix",
+                            #[cfg(feature = "rdf-12")]
+                                direction: None,
                         } => {
                             self.stack.push(N3State::N3DocExpectDot);
                             self.stack.push(N3State::PrefixExpectPrefix);
                             return self;
                         }
                         N3Token::LangTag {
-                            language: "base", #[cfg(
-                            feature = "rdf-12"
-                        )] direction: None
+                            language: "base",
+                            #[cfg(feature = "rdf-12")]
+                                direction: None,
                         } => {
                             self.stack.push(N3State::N3DocExpectDot);
                             self.stack.push(N3State::BaseExpectIri);
@@ -943,36 +970,48 @@ impl RuleRecognizer for N3Recognizer {
                     }
                     errors.push("A dot is expected at the end of N3 statements".into());
                 }
-                N3State::BaseExpectIri => return if let N3Token::IriRef(iri) = token {
-                    context.lexer_options.base_iri = Some(Iri::parse_unchecked(iri));
-                    self
-                } else {
-                    self.error(errors, "The BASE keyword should be followed by an IRI")
-                },
-                N3State::PrefixExpectPrefix => return match token {
+                N3State::BaseExpectIri => {
+                    if let N3Token::IriRef(iri) = token {
+                        context.lexer_options.base_iri = Some(Iri::parse_unchecked(iri));
+                        return self;
+                    } else {
+                        self = self.error(errors, "The BASE keyword should be followed by an IRI");
+                    }
+                }
+                N3State::PrefixExpectPrefix => match token {
                     N3Token::PrefixedName { prefix, local, .. } if local.is_empty() => {
-                        self.stack.push(N3State::PrefixExpectIri { name: prefix.to_owned() });
-                        self
+                        self.stack.push(N3State::PrefixExpectIri {
+                            name: prefix.to_owned(),
+                        });
+                        return self;
                     }
                     _ => {
-                        self.error(errors, "The PREFIX keyword should be followed by a prefix like 'ex:'")
+                        self = self.error(
+                            errors,
+                            "The PREFIX keyword should be followed by a prefix like 'ex:'",
+                        );
                     }
                 },
-                N3State::PrefixExpectIri { name } => return if let N3Token::IriRef(iri) = token {
-                    context.prefixes.insert(name, Iri::parse_unchecked(iri));
-                    self
-                } else {
-                    self.error(errors, "The PREFIX declaration should be followed by a prefix and its value as an IRI")
-                },
+                N3State::PrefixExpectIri { name } => {
+                    if let N3Token::IriRef(iri) = token {
+                        context.prefixes.insert(name, Iri::parse_unchecked(iri));
+                        return self;
+                    } else {
+                        self = self.error(errors, "The PREFIX declaration should be followed by a prefix and its value as an IRI");
+                    }
+                }
                 // [9]  triples  ::=  subject predicateObjectList?
                 N3State::Triples => {
                     self.stack.push(N3State::TriplesMiddle);
                     self.stack.push(N3State::Path);
                 }
-                N3State::TriplesMiddle => if matches!(token, N3Token::Punctuation("." | "]" | "}" | ")")) {} else {
-                    self.stack.push(N3State::TriplesEnd);
-                    self.stack.push(N3State::PredicateObjectList);
-                },
+                N3State::TriplesMiddle => {
+                    if matches!(token, N3Token::Punctuation("." | "]" | "}" | ")")) {
+                    } else {
+                        self.stack.push(N3State::TriplesEnd);
+                        self.stack.push(N3State::PredicateObjectList);
+                    }
+                }
                 N3State::TriplesEnd => {
                     self.terms.pop();
                 }
@@ -985,18 +1024,23 @@ impl RuleRecognizer for N3Recognizer {
                 N3State::PredicateObjectListEnd => {
                     self.predicates.pop();
                     if token == N3Token::Punctuation(";") {
-                        self.stack.push(N3State::PredicateObjectListPossibleContinuation);
+                        self.stack
+                            .push(N3State::PredicateObjectListPossibleContinuation);
                         return self;
                     }
                 }
-                N3State::PredicateObjectListPossibleContinuation => if token == N3Token::Punctuation(";") {
-                    self.stack.push(N3State::PredicateObjectListPossibleContinuation);
-                    return self;
-                } else if matches!(token, N3Token::Punctuation(";" | "." | "}" | "]" | ")")) {} else {
-                    self.stack.push(N3State::PredicateObjectListEnd);
-                    self.stack.push(N3State::ObjectsList);
-                    self.stack.push(N3State::Verb);
-                },
+                N3State::PredicateObjectListPossibleContinuation => {
+                    if token == N3Token::Punctuation(";") {
+                        self.stack
+                            .push(N3State::PredicateObjectListPossibleContinuation);
+                        return self;
+                    } else if matches!(token, N3Token::Punctuation(";" | "." | "}" | "]" | ")")) {
+                    } else {
+                        self.stack.push(N3State::PredicateObjectListEnd);
+                        self.stack.push(N3State::ObjectsList);
+                        self.stack.push(N3State::Verb);
+                    }
+                }
                 // [11]  objectList  ::=  object ( "," object) *
                 N3State::ObjectsList => {
                     self.stack.push(N3State::ObjectsListEnd);
@@ -1006,16 +1050,8 @@ impl RuleRecognizer for N3Recognizer {
                     let object = self.terms.pop().unwrap();
                     let subject = self.terms.last().unwrap().clone();
                     results.push(match self.predicates.last().unwrap().clone() {
-                        Predicate::Regular(predicate) => self.quad(
-                            subject,
-                            predicate,
-                            object,
-                        ),
-                        Predicate::Inverted(predicate) => self.quad(
-                            object,
-                            predicate,
-                            subject,
-                        )
+                        Predicate::Regular(predicate) => self.quad(subject, predicate, object),
+                        Predicate::Inverted(predicate) => self.quad(object, predicate, subject),
                     });
                     if token == N3Token::Punctuation(",") {
                         self.stack.push(N3State::ObjectsListEnd);
@@ -1041,15 +1077,23 @@ impl RuleRecognizer for N3Recognizer {
                         return self;
                     }
                     N3Token::Punctuation("=") => {
-                        self.predicates.push(Predicate::Regular(NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs").into()));
+                        self.predicates.push(Predicate::Regular(
+                            NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs").into(),
+                        ));
                         return self;
                     }
                     N3Token::Punctuation("=>") => {
-                        self.predicates.push(Predicate::Regular(NamedNode::new_unchecked("http://www.w3.org/2000/10/swap/log#implies").into()));
+                        self.predicates.push(Predicate::Regular(
+                            NamedNode::new_unchecked("http://www.w3.org/2000/10/swap/log#implies")
+                                .into(),
+                        ));
                         return self;
                     }
                     N3Token::Punctuation("<=") => {
-                        self.predicates.push(Predicate::Inverted(NamedNode::new_unchecked("http://www.w3.org/2000/10/swap/log#implies").into()));
+                        self.predicates.push(Predicate::Inverted(
+                            NamedNode::new_unchecked("http://www.w3.org/2000/10/swap/log#implies")
+                                .into(),
+                        ));
                         return self;
                     }
                     N3Token::Punctuation("<-") => {
@@ -1061,20 +1105,23 @@ impl RuleRecognizer for N3Recognizer {
                         self.stack.push(N3State::AfterRegularVerb);
                         self.stack.push(N3State::Path);
                     }
-                }
+                },
                 N3State::AfterRegularVerb => {
-                    self.predicates.push(Predicate::Regular(self.terms.pop().unwrap()));
+                    self.predicates
+                        .push(Predicate::Regular(self.terms.pop().unwrap()));
                 }
                 N3State::AfterInvertedVerb => {
-                    self.predicates.push(Predicate::Inverted(self.terms.pop().unwrap()));
+                    self.predicates
+                        .push(Predicate::Inverted(self.terms.pop().unwrap()));
                 }
-                N3State::AfterVerbIs => return match token {
+                N3State::AfterVerbIs => match token {
                     N3Token::PlainKeyword("of") => {
-                        self.predicates.push(Predicate::Inverted(self.terms.pop().unwrap()));
-                        self
+                        self.predicates
+                            .push(Predicate::Inverted(self.terms.pop().unwrap()));
+                        return self;
                     }
                     _ => {
-                        self.error(errors, "The keyword 'is' should be followed by a predicate then by the keyword 'of'")
+                        self = self.error(errors, "The keyword 'is' should be followed by a predicate then by the keyword 'of'");
                     }
                 },
                 // [13]  subject     ::=  expression
@@ -1087,22 +1134,28 @@ impl RuleRecognizer for N3Recognizer {
                 }
                 N3State::PathFollowUp => match token {
                     N3Token::Punctuation("!") => {
-                        self.stack.push(N3State::PathAfterIndicator { is_inverse: false });
+                        self.stack
+                            .push(N3State::PathAfterIndicator { is_inverse: false });
                         self.stack.push(N3State::PathItem);
                         return self;
                     }
                     N3Token::Punctuation("^") => {
-                        self.stack.push(N3State::PathAfterIndicator { is_inverse: true });
+                        self.stack
+                            .push(N3State::PathAfterIndicator { is_inverse: true });
                         self.stack.push(N3State::PathItem);
                         return self;
                     }
-                    _ => ()
+                    _ => (),
                 },
                 N3State::PathAfterIndicator { is_inverse } => {
                     let predicate = self.terms.pop().unwrap();
                     let previous = self.terms.pop().unwrap();
                     let current = BlankNode::default();
-                    results.push(if is_inverse { self.quad(current.clone(), predicate, previous) } else { self.quad(previous, predicate, current.clone()) });
+                    results.push(if is_inverse {
+                        self.quad(current.clone(), predicate, previous)
+                    } else {
+                        self.quad(previous, predicate, current.clone())
+                    });
                     self.terms.push(current.into());
                     self.stack.push(N3State::PathFollowUp);
                 }
@@ -1124,13 +1177,22 @@ impl RuleRecognizer for N3Recognizer {
                             self.terms.push(NamedNode::new_unchecked(iri).into());
                             self
                         }
-                        N3Token::PrefixedName { prefix, local, might_be_invalid_iri } => match resolve_local_name(prefix, &local, might_be_invalid_iri, &context.prefixes) {
+                        N3Token::PrefixedName {
+                            prefix,
+                            local,
+                            might_be_invalid_iri,
+                        } => match resolve_local_name(
+                            prefix,
+                            &local,
+                            might_be_invalid_iri,
+                            &context.prefixes,
+                        ) {
                             Ok(t) => {
                                 self.terms.push(t.into());
                                 self
                             }
-                            Err(e) => self.error(errors, e)
-                        }
+                            Err(e) => self.error(errors, e),
+                        },
                         N3Token::BlankNodeLabel(bnode) => {
                             self.terms.push(BlankNode::new_unchecked(bnode).into());
                             self
@@ -1152,23 +1214,28 @@ impl RuleRecognizer for N3Recognizer {
                             self
                         }
                         N3Token::Integer(v) => {
-                            self.terms.push(Literal::new_typed_literal(v, xsd::INTEGER).into());
+                            self.terms
+                                .push(Literal::new_typed_literal(v, xsd::INTEGER).into());
                             self
                         }
                         N3Token::Decimal(v) => {
-                            self.terms.push(Literal::new_typed_literal(v, xsd::DECIMAL).into());
+                            self.terms
+                                .push(Literal::new_typed_literal(v, xsd::DECIMAL).into());
                             self
                         }
                         N3Token::Double(v) => {
-                            self.terms.push(Literal::new_typed_literal(v, xsd::DOUBLE).into());
+                            self.terms
+                                .push(Literal::new_typed_literal(v, xsd::DOUBLE).into());
                             self
                         }
                         N3Token::PlainKeyword("true") => {
-                            self.terms.push(Literal::new_typed_literal("true", xsd::BOOLEAN).into());
+                            self.terms
+                                .push(Literal::new_typed_literal("true", xsd::BOOLEAN).into());
                             self
                         }
                         N3Token::PlainKeyword("false") => {
-                            self.terms.push(Literal::new_typed_literal("false", xsd::BOOLEAN).into());
+                            self.terms
+                                .push(Literal::new_typed_literal("false", xsd::BOOLEAN).into());
                             self
                         }
                         N3Token::Punctuation("{") => {
@@ -1176,9 +1243,11 @@ impl RuleRecognizer for N3Recognizer {
                             self.stack.push(N3State::FormulaContent);
                             self
                         }
-                        _ =>
-                            self.error(errors, "TOKEN is not a valid RDF value")
-                    }
+                        _ => {
+                            self = self.error(errors, "TOKEN is not a valid RDF value");
+                            continue;
+                        }
+                    };
                 }
                 N3State::PropertyListMiddle => match token {
                     N3Token::Punctuation("]") => {
@@ -1194,176 +1263,210 @@ impl RuleRecognizer for N3Recognizer {
                         self.stack.push(N3State::PropertyListEnd);
                         self.stack.push(N3State::PredicateObjectList);
                     }
-                }
-                N3State::PropertyListEnd => if token == N3Token::Punctuation("]") {
-                    return self;
-                } else {
-                    errors.push("blank node property lists should end with a ']'".into());
-                }
-                N3State::IriPropertyList => return match token {
-                    N3Token::IriRef(id) => {
-                        self.terms.push(NamedNode::new_unchecked(id).into());
-                        self.stack.push(N3State::PropertyListEnd);
-                        self.stack.push(N3State::PredicateObjectList);
-                        self
+                },
+                N3State::PropertyListEnd => {
+                    if token == N3Token::Punctuation("]") {
+                        return self;
+                    } else {
+                        errors.push("blank node property lists should end with a ']'".into());
                     }
-                    N3Token::PrefixedName { prefix, local, might_be_invalid_iri } => match resolve_local_name(prefix, &local, might_be_invalid_iri, &context.prefixes) {
-                        Ok(t) => {
-                            self.terms.push(t.into());
+                }
+                N3State::IriPropertyList => {
+                    return match token {
+                        N3Token::IriRef(id) => {
+                            self.terms.push(NamedNode::new_unchecked(id).into());
                             self.stack.push(N3State::PropertyListEnd);
                             self.stack.push(N3State::PredicateObjectList);
                             self
                         }
-                        Err(e) => {
-                            self.error(errors, e)
+                        N3Token::PrefixedName {
+                            prefix,
+                            local,
+                            might_be_invalid_iri,
+                        } => match resolve_local_name(
+                            prefix,
+                            &local,
+                            might_be_invalid_iri,
+                            &context.prefixes,
+                        ) {
+                            Ok(t) => {
+                                self.terms.push(t.into());
+                                self.stack.push(N3State::PropertyListEnd);
+                                self.stack.push(N3State::PredicateObjectList);
+                                self
+                            }
+                            Err(e) => self.error(errors, e),
+                        },
+                        _ => {
+                            self = self.error(
+                                errors,
+                                "The '[ id' construction should be followed by an IRI",
+                            );
+                            continue;
                         }
+                    };
+                }
+                N3State::CollectionBeginning => {
+                    if let N3Token::Punctuation(")") = token {
+                        self.terms.push(rdf::NIL.into());
+                        return self;
+                    } else {
+                        let root = BlankNode::default();
+                        self.terms.push(root.clone().into());
+                        self.terms.push(root.into());
+                        self.stack.push(N3State::CollectionPossibleEnd);
+                        self.stack.push(N3State::Path);
                     }
-                    _ => {
-                        self.error(errors, "The '[ id' construction should be followed by an IRI")
-                    }
-                },
-                N3State::CollectionBeginning => if let N3Token::Punctuation(")") = token {
-                    self.terms.push(rdf::NIL.into());
-                    return self;
-                } else {
-                    let root = BlankNode::default();
-                    self.terms.push(root.clone().into());
-                    self.terms.push(root.into());
-                    self.stack.push(N3State::CollectionPossibleEnd);
-                    self.stack.push(N3State::Path);
-                },
+                }
                 N3State::CollectionPossibleEnd => {
                     let value = self.terms.pop().unwrap();
                     let old = self.terms.pop().unwrap();
-                    results.push(self.quad(
-                        old.clone(),
-                        rdf::FIRST,
-                        value,
-                    ));
+                    results.push(self.quad(old.clone(), rdf::FIRST, value));
                     if let N3Token::Punctuation(")") = token {
-                        results.push(self.quad(
-                            old,
-                            rdf::REST,
-                            rdf::NIL,
-                        ));
+                        results.push(self.quad(old, rdf::REST, rdf::NIL));
                         return self;
                     }
                     let new = BlankNode::default();
-                    results.push(self.quad(
-                        old,
-                        rdf::REST,
-                        new.clone(),
-                    ));
+                    results.push(self.quad(old, rdf::REST, new.clone()));
                     self.terms.push(new.into());
                     self.stack.push(N3State::CollectionPossibleEnd);
                     self.stack.push(N3State::Path);
                 }
-                N3State::LiteralPossibleSuffix { value } => {
-                    match token {
-                        N3Token::LangTag { language, #[cfg(feature = "rdf-12")]direction } => {
-                            #[cfg(feature = "rdf-12")]
-                            if direction.is_some() {
-                                return self.error(errors, "rdf:dirLangString is not supported in N3");
-                            }
-                            self.terms.push(Literal::new_language_tagged_literal_unchecked(value, language.to_ascii_lowercase()).into());
-                            return self;
+                N3State::LiteralPossibleSuffix { value } => match token {
+                    N3Token::LangTag {
+                        language,
+                        #[cfg(feature = "rdf-12")]
+                        direction,
+                    } => {
+                        #[cfg(feature = "rdf-12")]
+                        if direction.is_some() {
+                            return self.error(errors, "rdf:dirLangString is not supported in N3");
                         }
-                        N3Token::Punctuation("^^") => {
-                            self.stack.push(N3State::LiteralExpectDatatype { value });
-                            return self;
-                        }
-                        _ => {
-                            self.terms.push(Literal::new_simple_literal(value).into());
-                        }
+                        self.terms.push(
+                            Literal::new_language_tagged_literal_unchecked(
+                                value,
+                                language.to_ascii_lowercase(),
+                            )
+                            .into(),
+                        );
+                        return self;
                     }
-                }
+                    N3Token::Punctuation("^^") => {
+                        self.stack.push(N3State::LiteralExpectDatatype { value });
+                        return self;
+                    }
+                    _ => {
+                        self.terms.push(Literal::new_simple_literal(value).into());
+                    }
+                },
                 N3State::LiteralExpectDatatype { value } => {
-                    match token {
-                        N3Token::IriRef(datatype) => {
-                            self.terms.push(Literal::new_typed_literal(value, NamedNode::new_unchecked(datatype)).into());
-                            return self;
-                        }
-                        N3Token::PrefixedName { prefix, local, might_be_invalid_iri } => match resolve_local_name(prefix, &local, might_be_invalid_iri, &context.prefixes) {
-                            Ok(datatype) => {
-                                self.terms.push(Literal::new_typed_literal(value, datatype).into());
-                                return self;
-                            }
-                            Err(e) => {
-                                return self.error(errors, e);
-                            }
-                        }
+                    let datatype = match token {
+                        N3Token::IriRef(datatype) => NamedNode::new_unchecked(datatype),
+                        N3Token::PrefixedName {
+                            prefix,
+                            local,
+                            might_be_invalid_iri,
+                        } => match resolve_local_name(
+                            prefix,
+                            &local,
+                            might_be_invalid_iri,
+                            &context.prefixes,
+                        ) {
+                            Ok(datatype) => datatype,
+                            Err(e) => return self.error(errors, e),
+                        },
                         _ => {
-                            errors.push("Expecting a datatype IRI after '^^, found TOKEN".into());
-                            self.stack.clear();
+                            self = self
+                                .error(errors, "Expecting a datatype IRI after '^^, found TOKEN");
+                            continue;
                         }
-                    }
+                    };
+                    let literal = if self.lenient {
+                        Literal::new_typed_literal(value, datatype)
+                    } else {
+                        match Literal::try_new_typed_literal(value, datatype) {
+                            Ok(literal) => literal,
+                            Err(e) => return self.error(errors, e.to_string()),
+                        }
+                    };
+                    self.terms.push(literal.into());
+                    return self;
                 }
                 // [24]  formulaContent  ::=  ( n3Statement ( "." formulaContent? ) ? ) | ( sparqlDirective formulaContent? )
-                N3State::FormulaContent => {
-                    match token {
-                        N3Token::Punctuation("}") => {
-                            self.terms.push(self.contexts.pop().unwrap().into());
-                            return self;
-                        }
-                        N3Token::PlainKeyword(k)if k.eq_ignore_ascii_case("base") => {
-                            self.stack.push(N3State::FormulaContent);
-                            self.stack.push(N3State::BaseExpectIri);
-                            return self;
-                        }
-                        N3Token::PlainKeyword(k)if k.eq_ignore_ascii_case("prefix") => {
-                            self.stack.push(N3State::FormulaContent);
-                            self.stack.push(N3State::PrefixExpectPrefix);
-                            return self;
-                        }
-                        N3Token::LangTag {
-                            language: "prefix", #[cfg(
-                            feature = "rdf-12"
-                        )] direction: None
-                        } => {
-                            self.stack.push(N3State::FormulaContentExpectDot);
-                            self.stack.push(N3State::PrefixExpectPrefix);
-                            return self;
-                        }
-                        N3Token::LangTag {
-                            language: "base", #[cfg(
-                            feature = "rdf-12"
-                        )] direction: None
-                        } => {
-                            self.stack.push(N3State::FormulaContentExpectDot);
-                            self.stack.push(N3State::BaseExpectIri);
-                            return self;
-                        }
-                        _ => {
-                            self.stack.push(N3State::FormulaContentExpectDot);
-                            self.stack.push(N3State::Triples);
-                        }
+                N3State::FormulaContent => match token {
+                    N3Token::Punctuation("}") => {
+                        self.terms.push(self.contexts.pop().unwrap().into());
+                        return self;
                     }
-                }
-                N3State::FormulaContentExpectDot => {
-                    match token {
-                        N3Token::Punctuation("}") => {
-                            self.terms.push(self.contexts.pop().unwrap().into());
-                            return self;
-                        }
-                        N3Token::Punctuation(".") => {
-                            self.stack.push(N3State::FormulaContent);
-                            return self;
-                        }
-                        _ => {
-                            errors.push("A dot is expected at the end of N3 statements".into());
-                            self.stack.push(N3State::FormulaContent);
-                        }
+                    N3Token::PlainKeyword(k) if k.eq_ignore_ascii_case("base") => {
+                        self.stack.push(N3State::FormulaContent);
+                        self.stack.push(N3State::BaseExpectIri);
+                        return self;
                     }
+                    N3Token::PlainKeyword(k) if k.eq_ignore_ascii_case("prefix") => {
+                        self.stack.push(N3State::FormulaContent);
+                        self.stack.push(N3State::PrefixExpectPrefix);
+                        return self;
+                    }
+                    N3Token::LangTag {
+                        language: "prefix",
+                        #[cfg(feature = "rdf-12")]
+                            direction: None,
+                    } => {
+                        self.expect_dot_in_formula();
+                        self.stack.push(N3State::PrefixExpectPrefix);
+                        return self;
+                    }
+                    N3Token::LangTag {
+                        language: "base",
+                        #[cfg(feature = "rdf-12")]
+                            direction: None,
+                    } => {
+                        self.expect_dot_in_formula();
+                        self.stack.push(N3State::BaseExpectIri);
+                        return self;
+                    }
+                    _ => {
+                        self.expect_dot_in_formula();
+                        self.stack.push(N3State::Triples);
+                    }
+                },
+                N3State::FormulaContentExpectDot { .. } => match token {
+                    N3Token::Punctuation("}") => {
+                        self.terms.push(self.contexts.pop().unwrap().into());
+                        return self;
+                    }
+                    N3Token::Punctuation(".") => {
+                        self.stack.push(N3State::FormulaContent);
+                        return self;
+                    }
+                    _ => {
+                        errors.push("A dot is expected at the end of N3 statements".into());
+                        self.stack.push(N3State::FormulaContent);
+                    }
+                },
+                N3State::RecoverStatement {
+                    mut nested_formulas,
+                } => {
+                    match token {
+                        N3Token::Punctuation("{") => nested_formulas += 1,
+                        N3Token::Punctuation("}") if nested_formulas > 0 => nested_formulas -= 1,
+                        N3Token::Punctuation("}") if !self.contexts.is_empty() => continue,
+                        N3Token::Punctuation(".") if nested_formulas == 0 => {
+                            if self.stack.is_empty() {
+                                self.stack.push(N3State::N3Doc);
+                            }
+                            return self;
+                        }
+                        _ => {}
+                    }
+                    self.stack
+                        .push(N3State::RecoverStatement { nested_formulas });
+                    return self;
                 }
             }
         }
-        // Empty stack
-        if token == N3Token::Punctuation(".") {
-            self.stack.push(N3State::N3Doc);
-            self
-        } else {
-            self
-        }
+        self
     }
 
     fn recognize_end(
@@ -1373,7 +1476,7 @@ impl RuleRecognizer for N3Recognizer {
         errors: &mut Vec<RuleRecognizerError>,
     ) {
         match &*self.stack {
-            [] | [N3State::N3Doc] => (),
+            [] | [N3State::N3Doc] | [.., N3State::RecoverStatement { .. }] => (),
             _ => errors.push("Unexpected end".into()), // TODO
         }
     }
@@ -1405,6 +1508,7 @@ impl N3Recognizer {
                 terms: Vec::new(),
                 predicates: Vec::new(),
                 contexts: Vec::new(),
+                lenient: unchecked,
             },
             N3RecognizerContext {
                 lexer_options: N3LexerOptions { base_iri },
@@ -1415,13 +1519,19 @@ impl N3Recognizer {
 
     #[must_use]
     fn error(
-        mut self,
+        self,
         errors: &mut Vec<RuleRecognizerError>,
         msg: impl Into<RuleRecognizerError>,
     ) -> Self {
         errors.push(msg.into());
-        self.stack.clear();
-        self
+        self.error_recovery_state()
+    }
+
+    fn expect_dot_in_formula(&mut self) {
+        self.stack.push(N3State::FormulaContentExpectDot {
+            terms_len: self.terms.len(),
+            predicates_len: self.predicates.len(),
+        });
     }
 
     fn quad(
@@ -1448,7 +1558,9 @@ enum N3State {
     N3DocExpectDot,
     BaseExpectIri,
     PrefixExpectPrefix,
-    PrefixExpectIri { name: String },
+    PrefixExpectIri {
+        name: String,
+    },
     Triples,
     TriplesMiddle,
     TriplesEnd,
@@ -1463,17 +1575,29 @@ enum N3State {
     AfterVerbIs,
     Path,
     PathFollowUp,
-    PathAfterIndicator { is_inverse: bool },
+    PathAfterIndicator {
+        is_inverse: bool,
+    },
     PathItem,
     PropertyListMiddle,
     PropertyListEnd,
     IriPropertyList,
     CollectionBeginning,
     CollectionPossibleEnd,
-    LiteralPossibleSuffix { value: String },
-    LiteralExpectDatatype { value: String },
+    LiteralPossibleSuffix {
+        value: String,
+    },
+    LiteralExpectDatatype {
+        value: String,
+    },
     FormulaContent,
-    FormulaContentExpectDot,
+    FormulaContentExpectDot {
+        terms_len: usize,
+        predicates_len: usize,
+    },
+    RecoverStatement {
+        nested_formulas: usize,
+    },
 }
 
 /// Iterator on the file prefixes.

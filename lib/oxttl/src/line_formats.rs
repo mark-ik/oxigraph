@@ -7,7 +7,6 @@ use crate::toolkit::{Lexer, Parser, RuleRecognizer, RuleRecognizerError, TokenOr
 use crate::{MAX_BUFFER_SIZE, MIN_BUFFER_SIZE};
 #[cfg(feature = "rdf-12")]
 use oxrdf::Triple;
-use oxrdf::vocab::rdf;
 use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 
 pub struct NQuadsRecognizer {
@@ -262,28 +261,34 @@ impl RuleRecognizer for NQuadsRecognizer {
                         "line jumps are not allowed in the middle of triples",
                     );
                 };
-                match token {
-                    N3Token::IriRef(d) => {
-                        if !self.lenient && d == rdf::LANG_STRING.as_str() {
-                            errors.push("The datatype of a literal without a language tag must not be rdf:langString".into());
-                        }
-                        #[cfg(feature = "rdf-12")]
-                        if !self.lenient && d == rdf::DIR_LANG_STRING.as_str() {
-                            errors.push("The datatype of a literal without a base direction must not be rdf:dirLangString".into());
-                        }
-                        self.objects.push(
-                            Literal::new_typed_literal(value, NamedNode::new_unchecked(d)).into(),
-                        );
-                        self.stack
-                            .push(NQuadsState::ExpectPossibleGraphOrEndOfQuotedTriple);
-                        self
-                    }
-                    _ => self.error(
+                let N3Token::IriRef(datatype) = &token else {
+                    return self.error(
                         context,
                         results,
                         errors,
                         TokenOrLineJump::Token(token),
                         "A literal datatype must be an IRI",
+                    );
+                };
+                let datatype = NamedNode::new_unchecked(datatype);
+                let literal = if self.lenient {
+                    Ok(Literal::new_typed_literal(value, datatype))
+                } else {
+                    Literal::try_new_typed_literal(value, datatype)
+                };
+                match literal {
+                    Ok(literal) => {
+                        self.objects.push(literal.into());
+                        self.stack
+                            .push(NQuadsState::ExpectPossibleGraphOrEndOfQuotedTriple);
+                        self
+                    }
+                    Err(error) => self.error(
+                        context,
+                        results,
+                        errors,
+                        TokenOrLineJump::Token(token),
+                        error.to_string(),
                     ),
                 }
             }
