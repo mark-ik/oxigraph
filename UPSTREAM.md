@@ -43,6 +43,12 @@ parser, so they do not cherry-pick onto 0.5; the fork carries small equivalents
 (engine-split D160, D162). At 0.6 they drop: upstream's own fixes replace them.
 With them the fork's testsuite runs with no ignores of the family's.
 
+The fork also applies successive type-scoped JSON-LD contexts to the accumulated
+active context. This preserves the claims from both types in the W3C EdDSA
+Data Integrity Appendix B.2 vector. The type term definitions still come from
+the original context, as required by the JSON-LD 1.1 expansion algorithm.
+[Expansion algorithm, step 11.2](https://www.w3.org/TR/json-ld11-api/#expansion-algorithm)
+
 ## Moving the fork
 
 1. Take a new 0.5.x tip by rebasing `mark-ik/0.5`; drop what upstream now carries.

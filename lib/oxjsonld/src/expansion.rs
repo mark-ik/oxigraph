@@ -1,6 +1,6 @@
 use crate::context::{
     JsonLdContext, JsonLdContextProcessor, JsonLdLoadDocumentOptions, JsonLdRemoteDocument,
-    has_keyword_form, is_keyword, json_node_from_events,
+    JsonLdTermDefinition, has_keyword_form, is_keyword, json_node_from_events,
 };
 use crate::error::JsonLdErrorCode;
 use crate::profile::JsonLdProcessingMode;
@@ -2768,9 +2768,14 @@ impl JsonLdExpansionConverter {
         let types_to_emit = types
             .into_iter()
             .filter_map(|value| {
-                // 11.2)
-                if let Some(scoped_context) =
-                    self.new_scoped_context(&typed_scoped_context, &value, false, false, errors)
+                // 11.2: look up the term in the original context and apply
+                // its local context to the cumulative active context.
+                if let Some(scoped_context) = typed_scoped_context
+                    .term_definitions
+                    .get(&value)
+                    .and_then(|definition| {
+                        self.apply_scoped_context(&active_context, definition, false, false, errors)
+                    })
                 {
                     active_context = Arc::new(scoped_context);
                 }
@@ -2973,7 +2978,23 @@ impl JsonLdExpansionConverter {
         propagate: bool,
         errors: &mut Vec<JsonLdSyntaxError>,
     ) -> Option<JsonLdContext> {
-        let term_definition = active_context.term_definitions.get(active_property)?;
+        self.apply_scoped_context(
+            active_context,
+            active_context.term_definitions.get(active_property)?,
+            override_protected,
+            propagate,
+            errors,
+        )
+    }
+
+    fn apply_scoped_context(
+        &self,
+        active_context: &JsonLdContext,
+        term_definition: &JsonLdTermDefinition,
+        override_protected: bool,
+        propagate: bool,
+        errors: &mut Vec<JsonLdSyntaxError>,
+    ) -> Option<JsonLdContext> {
         Some(self.context_processor.process_context(
             active_context,
             term_definition.context.clone()?,

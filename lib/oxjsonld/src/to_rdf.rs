@@ -1536,6 +1536,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multiple_type_scoped_contexts_apply_in_lexical_order() {
+        let document = r#"{
+            "@context": {
+                "A": {
+                    "@id": "https://example.com/A",
+                    "@context": {
+                        "first": "https://example.com/first",
+                        "choice": "https://example.com/earlier-choice"
+                    }
+                },
+                "B": {
+                    "@id": "https://example.com/B",
+                    "@context": {
+                        "second": "https://example.com/second",
+                        "choice": "https://example.com/later-choice"
+                    }
+                },
+                "child": "https://example.com/child"
+            },
+            "@id": "https://example.com/root",
+            "@type": ["B", "A"],
+            "first": "A",
+            "second": "B",
+            "choice": "applied last",
+            "child": {
+                "@id": "https://example.com/nested",
+                "first": "outside the type scope",
+                "second": "outside the type scope"
+            }
+        }"#;
+        let mut actual: Vec<_> = JsonLdParser::new()
+            .for_slice(document.as_bytes())
+            .map(|quad| quad.unwrap().to_string())
+            .collect();
+        actual.sort();
+        assert_eq!(
+            actual,
+            [
+                "<https://example.com/root> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.com/A>",
+                "<https://example.com/root> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.com/B>",
+                "<https://example.com/root> <https://example.com/child> <https://example.com/nested>",
+                "<https://example.com/root> <https://example.com/first> \"A\"",
+                "<https://example.com/root> <https://example.com/later-choice> \"applied last\"",
+                "<https://example.com/root> <https://example.com/second> \"B\"",
+            ]
+        );
+    }
+
+    #[test]
     fn test_canonicalize_xsd_number() {
         assert_eq!(
             canonicalize_xsd_number("12", false),
