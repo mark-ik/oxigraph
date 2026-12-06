@@ -1323,18 +1323,14 @@ impl JsonLdContextProcessor {
                 )
             }
         }
-        if let Some(term_definition) = active_context.term_definitions.get(value.as_ref()) {
-            if let Some(iri_mapping) = &term_definition.iri_mapping {
-                let iri_mapping = iri_mapping.as_ref()?;
-                // 4)
-                if is_keyword(iri_mapping) {
-                    return Some(iri_mapping.clone().into());
-                }
-                // 5)
-                if vocab {
-                    return Some(iri_mapping.clone().into());
-                }
-            }
+        // 4) and 5)
+        if let Some(iri_mapping) = active_context
+            .term_definitions
+            .get(value.as_ref())
+            .and_then(|term| term.iri_mapping.as_ref())
+            .filter(|iri_mapping| vocab || iri_mapping.as_deref().is_some_and(is_keyword))
+        {
+            return iri_mapping.clone().map(Into::into);
         }
         // 6.1)
         if let Some((prefix, suffix)) = value.split_once(':') {
