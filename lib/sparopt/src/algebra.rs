@@ -293,7 +293,13 @@ impl Expression {
             AlExpression::In(left, right) => {
                 let left = Self::from_sparql_algebra(left);
                 match right.len() {
-                    0 => Self::if_cond(left, false.into(), false.into()),
+                    // The empty list is always false but errors on the left side must still propagate.
+                    // sameTerm is used to evaluate the left side without computing its effective boolean value.
+                    0 => Self::if_cond(
+                        Self::SameTerm(Box::new(left), Box::new(false.into())),
+                        false.into(),
+                        false.into(),
+                    ),
                     1 => Self::Equal(
                         Box::new(left),
                         Box::new(Self::from_sparql_algebra(&right[0])),
