@@ -294,9 +294,9 @@ impl Expression {
                 let left = Self::from_sparql_algebra(left);
                 match right.len() {
                     // The empty list is always false but errors on the left side must still propagate.
-                    // sameTerm is used to evaluate the left side without computing its effective boolean value.
+                    // isIRI is used to evaluate the left side without computing its effective boolean value.
                     0 => Self::if_cond(
-                        Self::SameTerm(Box::new(left), Box::new(false.into())),
+                        Self::FunctionCall(Function::IsIri, vec![left]),
                         false.into(),
                         false.into(),
                     ),
