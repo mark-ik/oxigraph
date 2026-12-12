@@ -1024,14 +1024,9 @@ impl<R> InternalRdfXmlParser<R> {
                         });
                     }
                     "base" => {
-                        let iri = self.convert_attribute(&attribute)?;
-                        base_iri = Some(if self.lenient {
-                            Iri::parse_unchecked(iri.into_owned())
-                        } else {
-                            Iri::parse(iri.clone().into_owned()).map_err(|error| {
-                                RdfXmlSyntaxError::invalid_iri(iri.into(), error)
-                            })?
-                        })
+                        // A relative xml:base is resolved against the base of the parent element
+                        let iri = self.resolve_iri(None, self.convert_attribute(&attribute)?)?;
+                        base_iri = Some(Iri::parse_unchecked(iri.into_string()));
                     }
                     _ => (), // We ignore other xml attributes
                 }
