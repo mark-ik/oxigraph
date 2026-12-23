@@ -680,10 +680,8 @@ impl XmlInnerSolutionsParser {
                             )
                             .into());
                         };
-                        self.current_var = Some(
-                            attr.normalized_value(self.xml_version)?
-                                .into_owned(),
-                        );
+                        self.current_var =
+                            Some(attr.normalized_value(self.xml_version)?.into_owned());
                         self.state_stack.push(State::Binding);
                         Ok(None)
                     } else {
@@ -711,13 +709,10 @@ impl XmlInnerSolutionsParser {
                         for attr in event.attributes() {
                             let attr = attr.map_err(Error::from)?;
                             if attr.key.into_inner() == "xml:lang" {
-                                self.lang = Some(
-                                    attr.normalized_value(self.xml_version)?
-                                    .into_owned(),
-                                );
+                                self.lang =
+                                    Some(attr.normalized_value(self.xml_version)?.into_owned());
                             } else if attr.key.local_name().into_inner() == "datatype" {
-                                let iri = attr
-                                    .normalized_value(self.xml_version)?;
+                                let iri = attr.normalized_value(self.xml_version)?;
                                 self.datatype =
                                     Some(NamedNode::new(iri.as_ref()).map_err(|e| {
                                         QueryResultsSyntaxError::msg(format!(
@@ -727,10 +722,8 @@ impl XmlInnerSolutionsParser {
                             }
                             #[cfg(feature = "sparql-12")]
                             if attr.key.into_inner() == "its:dir" {
-                                self.direction = Some(
-                                    attr.normalized_value(self.xml_version)?
-                                    .into_owned(),
-                                );
+                                self.direction =
+                                    Some(attr.normalized_value(self.xml_version)?.into_owned());
                             }
                         }
                         self.state_stack.push(State::Literal);

@@ -28,6 +28,10 @@
     :nested_path
     :nested_expression
     :order_terms
+    :order_mixed_literals
+    :order_numeric_values
+    :order_durations
+    :cast_string_whitespace
     :nested_anonymous
     :unbound_variable_in_subquery
     :one_or_more_shared
@@ -47,6 +51,7 @@
     :arithmetic_left_associative
     :arithmetic_signed_literal
     :implicit_grouping_on_empty
+    :boolean_comparison
     ) .
 
 :eq_dirLangString rdf:type mf:QueryEvaluationTest ;
@@ -138,6 +143,21 @@
     mf:name "literals have an order for ORDER BY" ;
     mf:action [ qt:query <order_terms.rq> ] ;
     mf:result <order_terms.ttl> .
+
+:order_mixed_literals rdf:type mf:QueryEvaluationTest ;
+    mf:name "ORDER BY compares mixed literals transitively" ;
+    mf:action [ qt:query <order_mixed_literals.rq> ] ;
+    mf:result <order_mixed_literals.ttl> .
+
+:order_numeric_values rdf:type mf:QueryEvaluationTest ;
+    mf:name "ORDER BY compares numeric values exactly across datatypes" ;
+    mf:action [ qt:query <order_numeric_values.rq> ] ;
+    mf:result <order_numeric_values.ttl> .
+
+:order_durations rdf:type mf:QueryEvaluationTest ;
+    mf:name "ORDER BY compares durations by calendar arithmetic" ;
+    mf:action [ qt:query <order_durations.rq> ] ;
+    mf:result <order_durations.ttl> .
 
 :nested_anonymous rdf:type mf:QueryEvaluationTest ;
     mf:name "Nested anonymous" ;
@@ -241,3 +261,13 @@
     mf:name "Implicit aggregation on empty input still produces a row" ;
     mf:action [ qt:query <implicit_grouping_on_empty.rq> ] ;
     mf:result <true.srx> .
+
+:boolean_comparison rdf:type mf:QueryEvaluationTest ;
+    mf:name "Ordered comparisons between xsd:boolean values (op:boolean-less-than and op:boolean-greater-than)" ;
+    mf:action [ qt:query <boolean_comparison.rq> ] ;
+    mf:result <true.srx> .
+
+:cast_string_whitespace rdf:type mf:QueryEvaluationTest ;
+    mf:name "Casting a string ignores leading and trailing whitespace" ;
+    mf:action [ qt:query <cast_string_whitespace.rq> ] ;
+    mf:result <cast_string_whitespace.srx> .

@@ -17,6 +17,7 @@
 		<#langtag_with_numbers_ttl>
 		<#xml_entities>
 		<#xml_nested_entities>
+		<#xml_single_quoted_entities>
 		<#literal_value_space>
 		<#bad_parentheses>
 		<#keyword_vs_prefix_ttl>
@@ -26,7 +27,8 @@
         <#escaped_trailing_dot_trig>
         <#string_line_jump_ttl>
         <#xml_multiple_objects>
-        <#slightly_invalid_escape_sequence>
+        <#slightly_invalid_escape_sequence_nt>
+        <#slightly_invalid_escape_sequence_ttl>
         <#decimal_dot_vs_triple_dot>
         <#pname_trailing_dot_ttl>
         <#bnode_trailing_dot_nt>
@@ -94,6 +96,12 @@
 	mf:action <xml_nested_entities.rdf> ;
 	mf:result <xml_nested_entities.nt> .
 
+<#xml_single_quoted_entities>
+	rdf:type rdft:TestXMLEval ;
+	mf:name "custom XML entities with single quoted values" ;
+	mf:action <xml_single_quoted_entities.rdf> ;
+	mf:result <xml_single_quoted_entities.nt> .
+
 <#literal_value_space>
 	rdf:type rdft:TestXMLEval ;
 	mf:name "spaces in literal values" ;
@@ -145,10 +153,15 @@
 	mf:name "both a string and a node as values of the same predicate" ;
 	mf:action <xml_multiple_objects.rdf> .
 
-<#slightly_invalid_escape_sequence>
+<#slightly_invalid_escape_sequence_nt>
+	rdf:type rdft:TestNTriplesNegativeSyntax ;
+	mf:name "+ sign at the start of escape sequences" ;
+	mf:action <slightly_invalid_escape_sequence.nt> .
+
+<#slightly_invalid_escape_sequence_ttl>
 	rdf:type rdft:TestTurtleNegativeSyntax ;
 	mf:name "+ sign at the start of escape sequences" ;
-	mf:action <slightly_invalid_escape_sequence.ttl> .
+	mf:action <slightly_invalid_escape_sequence.nt> .
 
 <#decimal_dot_vs_triple_dot>
 	rdf:type rdft:TestTurtleEval ;

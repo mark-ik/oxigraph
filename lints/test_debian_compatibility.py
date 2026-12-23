@@ -13,8 +13,6 @@ ALLOWED_MISSING_PACKAGES = {
     "oxiri",
     "wkt",
     "quick-xml",
-    "getrandom",
-    "rand",
 }
 
 base_path = Path(__file__).parent.parent

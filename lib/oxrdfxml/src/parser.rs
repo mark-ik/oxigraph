@@ -659,7 +659,8 @@ impl<'a> Iterator for RdfXmlPrefixesIter<'a> {
                     }
                 },
                 {
-                    let Ok(Cow::Borrowed(value)) = unescape_with(value.into_inner(), |_| None) else {
+                    let Ok(Cow::Borrowed(value)) = unescape_with(value.into_inner(), |_| None)
+                    else {
                         continue;
                     };
                     if !self.lenient && Iri::parse(value).is_err() {
@@ -899,12 +900,17 @@ impl<R> InternalRdfXmlParser<R> {
                         "<!ENTITY declarations should contain both an entity name and an entity value",
                     )
                 })?;
-                let input = input.trim_start().strip_prefix('\"').ok_or_else(|| {
-                    RdfXmlSyntaxError::msg("<!ENTITY values should be enclosed in double quotes")
-                })?;
-                let (entity_value, input) = input.split_once('"').ok_or_else(|| {
+                let input = input.trim_start();
+                let quote = input
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, '"' | '\''))
+                    .ok_or_else(|| {
+                        RdfXmlSyntaxError::msg("<!ENTITY values should be enclosed in quotes")
+                    })?;
+                let (entity_value, input) = input[1..].split_once(quote).ok_or_else(|| {
                     RdfXmlSyntaxError::msg(
-                        "<!ENTITY declarations values should be enclosed in double quotes",
+                        "<!ENTITY declarations values should be enclosed in quotes",
                     )
                 })?;
                 input.trim_start().strip_prefix('>').ok_or_else(|| {
@@ -1503,15 +1509,14 @@ impl<R> InternalRdfXmlParser<R> {
     ) -> Result<String, RdfXmlParseError> {
         match namespace {
             ResolveResult::Bound(ns) => {
-                let mut value = String::with_capacity(
-                    ns.into_inner().len() + local_name.into_inner().len(),
-                );
-                value.push_str(ns.into_inner());
-                value.push_str(local_name.into_inner());
+                let value = [ns.into_inner(), local_name.into_inner()].concat();
                 Ok(
-                    unescape_with(&value, |e| self.custom_entities.resolve(e))
+                    match unescape_with(&value, |e| self.custom_entities.resolve(e))
                         .map_err(Error::from)?
-                        .to_string(),
+                    {
+                        Cow::Borrowed(_) => value,
+                        Cow::Owned(value) => value,
+                    },
                 )
             }
             ResolveResult::Unbound => {
