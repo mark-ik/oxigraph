@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::char;
 use std::collections::{HashMap, HashSet};
 use std::mem::take;
+use std::ops::RangeInclusive;
 #[cfg(feature = "standard-unicode-escaping")]
 use std::str::Chars;
 use std::str::FromStr;
@@ -1032,6 +1033,133 @@ impl ParserState {
     }
 }
 
+/// A function of the SPARQL grammar with only expressions as arguments
+enum BuiltInFunction {
+    Function(Function, RangeInclusive<usize>),
+    Coalesce,
+    If,
+    SameTerm,
+}
+
+impl BuiltInFunction {
+    fn from_name(name: &str) -> Result<Self, &'static str> {
+        let (function, arguments) = match name.to_ascii_uppercase().as_str() {
+            "COALESCE" => return Ok(Self::Coalesce),
+            "IF" => return Ok(Self::If),
+            "SAMETERM" => return Ok(Self::SameTerm),
+            "STR" => (Function::Str, 1..=1),
+            "LANG" => (Function::Lang, 1..=1),
+            "DATATYPE" => (Function::Datatype, 1..=1),
+            "IRI" | "URI" => (Function::Iri, 1..=1),
+            "ABS" => (Function::Abs, 1..=1),
+            "CEIL" => (Function::Ceil, 1..=1),
+            "FLOOR" => (Function::Floor, 1..=1),
+            "ROUND" => (Function::Round, 1..=1),
+            "STRLEN" => (Function::StrLen, 1..=1),
+            "UCASE" => (Function::UCase, 1..=1),
+            "LCASE" => (Function::LCase, 1..=1),
+            "ENCODE_FOR_URI" => (Function::EncodeForUri, 1..=1),
+            "YEAR" => (Function::Year, 1..=1),
+            "MONTH" => (Function::Month, 1..=1),
+            "DAY" => (Function::Day, 1..=1),
+            "HOURS" => (Function::Hours, 1..=1),
+            "MINUTES" => (Function::Minutes, 1..=1),
+            "SECONDS" => (Function::Seconds, 1..=1),
+            "TIMEZONE" => (Function::Timezone, 1..=1),
+            "TZ" => (Function::Tz, 1..=1),
+            "MD5" => (Function::Md5, 1..=1),
+            "SHA1" => (Function::Sha1, 1..=1),
+            "SHA256" => (Function::Sha256, 1..=1),
+            "SHA384" => (Function::Sha384, 1..=1),
+            "SHA512" => (Function::Sha512, 1..=1),
+            "ISIRI" | "ISURI" => (Function::IsIri, 1..=1),
+            "ISBLANK" => (Function::IsBlank, 1..=1),
+            "ISLITERAL" => (Function::IsLiteral, 1..=1),
+            "ISNUMERIC" => (Function::IsNumeric, 1..=1),
+            "LANGMATCHES" => (Function::LangMatches, 2..=2),
+            "CONTAINS" => (Function::Contains, 2..=2),
+            "STRSTARTS" => (Function::StrStarts, 2..=2),
+            "STRENDS" => (Function::StrEnds, 2..=2),
+            "STRBEFORE" => (Function::StrBefore, 2..=2),
+            "STRAFTER" => (Function::StrAfter, 2..=2),
+            "STRLANG" => (Function::StrLang, 2..=2),
+            "STRDT" => (Function::StrDt, 2..=2),
+            "RAND" => (Function::Rand, 0..=0),
+            "NOW" => (Function::Now, 0..=0),
+            "UUID" => (Function::Uuid, 0..=0),
+            "STRUUID" => (Function::StrUuid, 0..=0),
+            "BNODE" => (Function::BNode, 0..=1),
+            "CONCAT" => (Function::Concat, 0..=usize::MAX),
+            "SUBSTR" => (Function::SubStr, 2..=3),
+            "REPLACE" => (Function::Replace, 3..=4),
+            "REGEX" => (Function::Regex, 2..=3),
+            #[cfg(feature = "sparql-12")]
+            "LANGDIR" => (Function::LangDir, 1..=1),
+            #[cfg(not(feature = "sparql-12"))]
+            "LANGDIR" => return Err("The LANGDIR function is only available in SPARQL 1.2"),
+            #[cfg(feature = "sparql-12")]
+            "STRLANGDIR" => (Function::StrLangDir, 3..=3),
+            #[cfg(not(feature = "sparql-12"))]
+            "STRLANGDIR" => return Err("The STRLANGDIR function is only available in SPARQL 1.2"),
+            #[cfg(feature = "sparql-12")]
+            "HASLANG" => (Function::HasLang, 1..=1),
+            #[cfg(not(feature = "sparql-12"))]
+            "HASLANG" => return Err("The hasLang function is only available in SPARQL 1.2"),
+            #[cfg(feature = "sparql-12")]
+            "HASLANGDIR" => (Function::HasLangDir, 1..=1),
+            #[cfg(not(feature = "sparql-12"))]
+            "HASLANGDIR" => return Err("The hasLangDir function is only available in SPARQL 1.2"),
+            #[cfg(feature = "sparql-12")]
+            "TRIPLE" => (Function::Triple, 3..=3),
+            #[cfg(not(feature = "sparql-12"))]
+            "TRIPLE" => return Err("The TRIPLE function is only available in SPARQL 1.2"),
+            #[cfg(feature = "sparql-12")]
+            "SUBJECT" => (Function::Subject, 1..=1),
+            #[cfg(not(feature = "sparql-12"))]
+            "SUBJECT" => return Err("The SUBJECT function is only available in SPARQL 1.2"),
+            #[cfg(feature = "sparql-12")]
+            "PREDICATE" => (Function::Predicate, 1..=1),
+            #[cfg(not(feature = "sparql-12"))]
+            "PREDICATE" => return Err("The PREDICATE function is only available in SPARQL 1.2"),
+            #[cfg(feature = "sparql-12")]
+            "OBJECT" => (Function::Object, 1..=1),
+            #[cfg(not(feature = "sparql-12"))]
+            "OBJECT" => return Err("The OBJECT function is only available in SPARQL 1.2"),
+            #[cfg(feature = "sparql-12")]
+            "ISTRIPLE" => (Function::IsTriple, 1..=1),
+            #[cfg(not(feature = "sparql-12"))]
+            "ISTRIPLE" => return Err("The isTriple function is only available in SPARQL 1.2"),
+            #[cfg(feature = "sep-0002")]
+            "ADJUST" => (Function::Adjust, 2..=2),
+            #[cfg(not(feature = "sep-0002"))]
+            "ADJUST" => return Err("The ADJUST function is only available in SPARQL-dev SEP 0002"),
+            _ => return Err("the name of a function"),
+        };
+        Ok(Self::Function(function, arguments))
+    }
+
+    fn call(self, arguments: Vec<Expression>) -> Result<Expression, &'static str> {
+        match self {
+            Self::Function(function, count) => {
+                if count.contains(&arguments.len()) {
+                    Ok(Expression::FunctionCall(function, arguments))
+                } else {
+                    Err("a different number of arguments")
+                }
+            }
+            Self::Coalesce => Ok(Expression::Coalesce(arguments)),
+            Self::If => {
+                let [a, b, c] = arguments.try_into().map_err(|_| "three arguments")?;
+                Ok(Expression::If(Box::new(a), Box::new(b), Box::new(c)))
+            }
+            Self::SameTerm => {
+                let [a, b] = arguments.try_into().map_err(|_| "two arguments")?;
+                Ok(Expression::SameTerm(Box::new(a), Box::new(b)))
+            }
+        }
+    }
+}
+
 fn unescape_iriref(mut input: &str) -> Result<String, &'static str> {
     let mut output = String::with_capacity(input.len());
     while let Some((before, after)) = input.split_once('\\') {
@@ -1698,11 +1826,12 @@ parser! {
 
         rule Constraint() -> Expression = BrackettedExpression() / FunctionCall() / BuiltInCall()
 
-        rule FunctionCall() -> Expression = f:iri() _ a:ArgList() {?
+        rule FunctionCall() -> Expression = f:FunctionCall_name() _ a:ArgList() { Expression::FunctionCall(Function::Custom(f), a) }
+        rule FunctionCall_name() -> NamedNode = f:iri() {?
             if state.custom_aggregate_functions.contains(&f) {
                 Err("This custom function is an aggregate function and not a regular function")
             } else {
-                Ok(Expression::FunctionCall(Function::Custom(f), a))
+                Ok(f)
             }
         }
 
@@ -2282,165 +2411,53 @@ parser! {
 
         rule BrackettedExpression() -> Expression = "(" _ e:Expression() _ ")" { e }
 
+        // Each argument should be parsed only once: with an alternative per number of arguments
+        // the complexity would be exponential in the number of nested calls.
+        // Each alternative adds to the stack usage of the nested calls, so there are few of them.
         rule BuiltInCall() -> Expression =
             a:Aggregate() {? state.new_aggregation(a).map(Into::into) } /
-            i("STR") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Str, vec![e]) } /
-            i("LANG") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Lang, vec![e]) } /
-            i("LANGMATCHES") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::FunctionCall(Function::LangMatches, vec![a, b]) } /
-            i("LANGDIR") _ "(" _ e:Expression() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::LangDir, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The LANGDIR function is only available in SPARQL 1.2")}
-            } /
-            i("DATATYPE") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Datatype, vec![e]) } /
             i("BOUND") _ "(" _ v:Var() _ ")" { Expression::Bound(v) } /
-            (i("IRI") / i("URI")) _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Iri, vec![e]) } /
-            i("BNODE") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::BNode, vec![e]) } /
-            i("BNODE") NIL() { Expression::FunctionCall(Function::BNode, vec![]) }  /
-            i("RAND") _ NIL() { Expression::FunctionCall(Function::Rand, vec![]) } /
-            i("ABS") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Abs, vec![e]) } /
-            i("CEIL") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Ceil, vec![e]) } /
-            i("FLOOR") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Floor, vec![e]) } /
-            i("ROUND") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Round, vec![e]) } /
-            i("CONCAT") e:ExpressionList() { Expression::FunctionCall(Function::Concat, e) } /
-            SubstringExpression() /
-            i("STRLEN") _ "(" _ e: Expression() _ ")" { Expression::FunctionCall(Function::StrLen, vec![e]) } /
-            StrReplaceExpression() /
-            i("UCASE") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::UCase, vec![e]) } /
-            i("LCASE") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::LCase, vec![e]) } /
-            i("ENCODE_FOR_URI") _ "(" _ e: Expression() _ ")" { Expression::FunctionCall(Function::EncodeForUri, vec![e]) } /
-            i("CONTAINS") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::FunctionCall(Function::Contains, vec![a, b]) } /
-            i("STRSTARTS") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::FunctionCall(Function::StrStarts, vec![a, b]) } /
-            i("STRENDS") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::FunctionCall(Function::StrEnds, vec![a, b]) } /
-            i("STRBEFORE") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::FunctionCall(Function::StrBefore, vec![a, b]) } /
-            i("STRAFTER") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::FunctionCall(Function::StrAfter, vec![a, b]) } /
-            i("YEAR") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Year, vec![e]) } /
-            i("MONTH") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Month, vec![e]) } /
-            i("DAY") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Day, vec![e]) } /
-            i("HOURS") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Hours, vec![e]) } /
-            i("MINUTES") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Minutes, vec![e]) } /
-            i("SECONDS") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Seconds, vec![e]) } /
-            i("TIMEZONE") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Timezone, vec![e]) } /
-            i("TZ") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Tz, vec![e]) } /
-            i("NOW") _ NIL() { Expression::FunctionCall(Function::Now, vec![]) } /
-            i("UUID") _ NIL() { Expression::FunctionCall(Function::Uuid, vec![]) }/
-            i("STRUUID") _ NIL() { Expression::FunctionCall(Function::StrUuid, vec![]) } /
-            i("MD5") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Md5, vec![e]) } /
-            i("SHA1") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Sha1, vec![e]) } /
-            i("SHA256") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Sha256, vec![e]) } /
-            i("SHA384") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Sha384, vec![e]) } /
-            i("SHA512") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::Sha512, vec![e]) } /
-            i("COALESCE") e:ExpressionList() { Expression::Coalesce(e) } /
-            i("IF") _ "(" _ a:Expression() _ "," _ b:Expression() _ "," _ c:Expression() _ ")" { Expression::If(Box::new(a), Box::new(b), Box::new(c)) } /
-            i("STRLANG") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::FunctionCall(Function::StrLang, vec![a, b]) }  /
-            i("STRLANGDIR") _ "(" _ a:Expression() _ "," _ b:Expression() _ "," _ c:Expression() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::StrLangDir, vec![a, b, c]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The STRLANGDIR function is only available in SPARQL 1.2")}
-            } /
-            i("STRDT") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::FunctionCall(Function::StrDt, vec![a, b]) } /
-            i("sameTerm") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::SameTerm(Box::new(a), Box::new(b)) } /
-            (i("isIRI") / i("isURI")) _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::IsIri, vec![e]) } /
-            i("isBLANK") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::IsBlank, vec![e]) } /
-            i("isLITERAL") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::IsLiteral, vec![e]) } /
-            i("isNUMERIC") _ "(" _ e:Expression() _ ")" { Expression::FunctionCall(Function::IsNumeric, vec![e]) } /
-            i("hasLang") _ "(" _ e:Expression() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::HasLang, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The hasLang function is only available in SPARQL 1.2")}
-            } /
-            i("hasLangDir") _ "(" _ e:Expression() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::HasLangDir, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The hasLangDir function is only available in SPARQL 1.2")}
-            } /
-            RegexExpression() /
             ExistsFunc() /
             NotExistsFunc() /
-            i("TRIPLE") _ "(" _ s:Expression() _ "," _ p:Expression() "," _ o:Expression() ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Triple, vec![s, p, o]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The TRIPLE function is only available in SPARQL 1.2")}
-            } /
-            i("SUBJECT") _ "(" _ e:Expression() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Subject, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The SUBJECT function is only available in SPARQL 1.2")}
-            } /
-            i("PREDICATE") _ "(" _ e:Expression() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Predicate, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The PREDICATE function is only available in SPARQL 1.2")}
-            } /
-            i("OBJECT") _ "(" _ e:Expression() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Object, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The OBJECT function is only available in SPARQL 1.2")}
-            } /
-            i("isTriple") _ "(" _ e:Expression() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::IsTriple, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The isTriple function is only available in SPARQL 1.2")}
-            } /
-            i("ADJUST") _ "("  _ a:Expression() _ "," _ b:Expression() _ ")" {?
-                #[cfg(feature = "sep-0002")]{Ok(Expression::FunctionCall(Function::Adjust, vec![a, b]))}
-                #[cfg(not(feature = "sep-0002"))]{Err("The ADJUST function is only available in SPARQL-dev SEP 0002")}
-            }
-
-        rule RegexExpression() -> Expression =
-            i("REGEX") _ "(" _ a:Expression() _ "," _ b:Expression() _ "," _ c:Expression() _ ")" { Expression::FunctionCall(Function::Regex, vec![a, b, c]) } /
-            i("REGEX") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::FunctionCall(Function::Regex, vec![a, b]) }
-
-
-        rule SubstringExpression() -> Expression =
-            i("SUBSTR") _ "(" _ a:Expression() _ "," _ b:Expression() _ "," _ c:Expression() _ ")" { Expression::FunctionCall(Function::SubStr, vec![a, b, c]) } /
-            i("SUBSTR") _ "(" _ a:Expression() _ "," _ b:Expression() _ ")" { Expression::FunctionCall(Function::SubStr, vec![a, b]) }
-
-
-        rule StrReplaceExpression() -> Expression =
-            i("REPLACE") _ "(" _ a:Expression() _ "," _ b:Expression() _ "," _ c:Expression() _ "," _ d:Expression() _ ")" { Expression::FunctionCall(Function::Replace, vec![a, b, c, d]) } /
-            i("REPLACE") _ "(" _ a:Expression() _ "," _ b:Expression() _ "," _ c:Expression() _ ")" { Expression::FunctionCall(Function::Replace, vec![a, b, c]) }
+            f:BuiltInFunctionName() _ args:ArgList() {? f.call(args) }
+        rule BuiltInFunctionName() -> BuiltInFunction = name:KeywordBeforeBracket() {? BuiltInFunction::from_name(name) }
+        rule KeywordBeforeBracket() -> &'input str = name:$(['a'..='z' | 'A'..='Z'] ['a'..='z' | 'A'..='Z' | '0'..='9' | '_']*) &(_ "(") { name }
 
         rule ExistsFunc() -> Expression = i("EXISTS") _ p:GroupGraphPattern() { Expression::Exists(Box::new(p)) }
 
         rule NotExistsFunc() -> Expression = i("NOT") _ i("EXISTS") _ p:GroupGraphPattern() { Expression::Not(Box::new(Expression::Exists(Box::new(p)))) }
 
         rule Aggregate() -> AggregateExpression =
-            i("COUNT") _ "(" _ i("DISTINCT") _ "*" _ ")" { AggregateExpression::CountSolutions { distinct: true } } /
-            i("COUNT") _ "(" _ i("DISTINCT") _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Count, expr, distinct: true } } /
-            i("COUNT") _ "(" _ "*" _ ")" { AggregateExpression::CountSolutions { distinct: false } } /
-            i("COUNT") _ "(" _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Count, expr, distinct: false } } /
-            i("SUM") _ "(" _ i("DISTINCT") _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Sum, expr, distinct: true } } /
-            i("SUM") _ "(" _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Sum, expr, distinct: false } } /
-            i("MIN") _ "(" _ i("DISTINCT") _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Min, expr, distinct: true } } /
-            i("MIN") _ "(" _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Min, expr, distinct: false } } /
-            i("MAX") _ "(" _ i("DISTINCT") _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Max, expr, distinct: true } } /
-            i("MAX") _ "(" _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Max, expr, distinct: false } } /
-            i("AVG") _ "(" _ i("DISTINCT") _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Avg, expr, distinct: true } } /
-            i("AVG") _ "(" _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Avg, expr, distinct: false } } /
-            i("SAMPLE") _ "(" _ i("DISTINCT") _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Sample, expr, distinct: true } } /
-            i("SAMPLE") _ "(" _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Sample, expr, distinct: false } } /
-            i("GROUP_CONCAT") _ "(" _ i("DISTINCT") _ expr:Expression() _ ";" _ i("SEPARATOR") _ "=" _ s:String() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::GroupConcat { separator: Some(s) }, expr, distinct: true } } /
-            i("GROUP_CONCAT") _ "(" _ i("DISTINCT") _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::GroupConcat { separator: None }, expr, distinct: true } } /
-            i("GROUP_CONCAT") _ "(" _ expr:Expression() _ ";" _ i("SEPARATOR") _ "=" _ s:String() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::GroupConcat { separator: Some(s) }, expr, distinct: false } } /
-            i("GROUP_CONCAT") _ "(" _ expr:Expression() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::GroupConcat { separator: None }, expr, distinct: false } } /
-            name:iri() _ "(" _ i("DISTINCT") _ expr:Expression() _ ")" {?
-                if state.custom_aggregate_functions.contains(&name) {
-                    Ok(AggregateExpression::FunctionCall { name: AggregateFunction::Custom(name), expr, distinct: true })
-                } else {
-                    Err("This custom function is a regular function and not an aggregate function")
+            i("COUNT") _ "(" _ distinct:Distinct() "*" _ ")" { AggregateExpression::CountSolutions { distinct } } /
+            i("GROUP_CONCAT") _ "(" _ distinct:Distinct() expr:Expression() _ separator:GroupConcatSeparator()? ")" {
+                AggregateExpression::FunctionCall { name: AggregateFunction::GroupConcat { separator }, expr, distinct }
+            } /
+            name:AggregateFunctionName() _ "(" _ distinct:Distinct() expr:Expression() _ ")" { AggregateExpression::FunctionCall { name, expr, distinct } }
+        rule Distinct() -> bool = distinct:(i("DISTINCT") _)? { distinct.is_some() }
+        rule GroupConcatSeparator() -> String = ";" _ i("SEPARATOR") _ "=" _ s:String() _ { s }
+        rule AggregateFunctionName() -> AggregateFunction =
+            name:KeywordBeforeBracket() {?
+                match name.to_ascii_uppercase().as_str() {
+                    "COUNT" => Ok(AggregateFunction::Count),
+                    "SUM" => Ok(AggregateFunction::Sum),
+                    "MIN" => Ok(AggregateFunction::Min),
+                    "MAX" => Ok(AggregateFunction::Max),
+                    "AVG" => Ok(AggregateFunction::Avg),
+                    "SAMPLE" => Ok(AggregateFunction::Sample),
+                    _ => Err("the name of an aggregate function")
                 }
             } /
-            name:iri() _ "(" _ expr:Expression() _ ")" {?
+            name:iri() {?
                 if state.custom_aggregate_functions.contains(&name) {
-                    Ok(AggregateExpression::FunctionCall { name: AggregateFunction::Custom(name), expr, distinct: false })
+                    Ok(AggregateFunction::Custom(name))
                 } else {
                     Err("This custom function is a regular function and not an aggregate function")
                 }
             }
 
-        rule iriOrFunction() -> Expression = i: iri() _ a: ArgList()? {?
-            if let Some(a) = a {
-                if state.custom_aggregate_functions.contains(&i) {
-                    Err("This custom function is an aggregate function and not a regular function")
-                } else {
-                    Ok(Expression::FunctionCall(Function::Custom(i), a))
-                }
-            } else {
-                Ok(i.into())
-            }
-        }
+        rule iriOrFunction() -> Expression =
+            i:iri() !(_ "(") { i.into() } /
+            FunctionCall()
 
         rule RDFLiteral() -> Literal =
             value:String() _ "^^" _ datatype:iri() { Literal::new_typed_literal(value, datatype) } /
