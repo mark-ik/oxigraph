@@ -12,6 +12,7 @@ use oxsdatatypes::{Date, DayTimeDuration, Duration, Time, YearMonthDuration};
 #[cfg(feature = "calendar-ext")]
 use oxsdatatypes::{GDay, GMonth, GMonthDay, GYear, GYearMonth};
 use rustc_hash::{FxBuildHasher, FxHashSet};
+use sparopt::QuadsEstimate;
 use std::convert::Infallible;
 use std::error::Error;
 use std::hash::{Hash, Hasher};
@@ -121,6 +122,22 @@ pub trait QueryableDataset<'a>: Sized + 'a {
     fn externalize_term(&self, term: Self::InternalTerm) -> Result<Term, Self::Error>;
 
     // Optional methods that can be overridden for better performances
+
+    /// Estimates how many quads [`internal_quads_for_pattern`](Self::internal_quads_for_pattern) returns for the same pattern
+    /// and what terms they have in each place.
+    ///
+    /// It is called for the triple patterns of a query to choose the order of the joins,
+    /// so it has to be a lot faster than reading the quads. `None` if it is not known.
+    fn estimate_internal_quads(
+        &self,
+        subject: Option<&Self::InternalTerm>,
+        predicate: Option<&Self::InternalTerm>,
+        object: Option<&Self::InternalTerm>,
+        graph_name: Option<Option<&Self::InternalTerm>>,
+    ) -> Option<QuadsEstimate> {
+        let _: (_, _, _, _) = (subject, predicate, object, graph_name);
+        None
+    }
 
     /// Builds an [`ExpressionTerm`] from an internal term
     fn externalize_expression_term(

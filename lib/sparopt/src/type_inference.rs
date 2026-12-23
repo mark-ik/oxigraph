@@ -8,21 +8,9 @@ use std::iter::repeat;
 use std::ops::{BitAnd, BitOr};
 use std::rc::Rc;
 
-pub fn infer_graph_pattern_types(pattern: &GraphPattern, types: VariableTypes) -> VariableTypes {
-    infer_types(pattern, types, true)
-}
-
-/// Same as [`infer_graph_pattern_types`] but the types of the variables that might be unbound are not accurate.
-///
-/// It is way faster if there are nested `OPTIONAL` because they never bind a variable for sure.
-pub fn infer_bound_variables(pattern: &GraphPattern, types: VariableTypes) -> VariableTypes {
-    infer_types(pattern, types, false)
-}
-
-fn infer_types(
+pub fn infer_graph_pattern_types(
     pattern: &GraphPattern,
     mut types: VariableTypes,
-    with_optionals: bool,
 ) -> VariableTypes {
     match pattern {
         GraphPattern::QuadPattern {
@@ -49,37 +37,32 @@ fn infer_types(
             types
         }
         GraphPattern::Graph { graph_name, inner } => {
-            let mut types = infer_types(inner, types, with_optionals);
+            let mut types = infer_graph_pattern_types(inner, types);
             if let NamedNodePattern::Variable(v) = graph_name {
                 types.intersect_variable_with(v, VariableType::NAMED_NODE)
             }
             types
         }
         GraphPattern::Join { left, right, .. } => {
-            let mut output_types = infer_types(left, types.clone(), with_optionals);
-            output_types.intersect_with(infer_types(right, types, with_optionals));
+            let mut output_types = infer_graph_pattern_types(left, types.clone());
+            output_types.intersect_with(infer_graph_pattern_types(right, types));
             output_types
         }
         #[cfg(feature = "sep-0006")]
-        GraphPattern::Lateral { left, right } => infer_types(
-            right,
-            infer_types(left, types, with_optionals),
-            with_optionals,
-        ),
+        GraphPattern::Lateral { left, right } => {
+            infer_graph_pattern_types(right, infer_graph_pattern_types(left, types))
+        }
         GraphPattern::LeftJoin { left, right, .. } => {
-            if !with_optionals {
-                return infer_types(left, types, with_optionals);
-            }
-            let mut right_types = infer_types(right, types.clone(), with_optionals); // TODO: expression
+            let mut right_types = infer_graph_pattern_types(right, types.clone()); // TODO: expression
             right_types.set_all_undef(); // Right might be unset
-            let mut output_types = infer_types(left, types, with_optionals);
+            let mut output_types = infer_graph_pattern_types(left, types);
             output_types.intersect_with(right_types);
             output_types
         }
-        GraphPattern::Minus { left, .. } => infer_types(left, types, with_optionals),
+        GraphPattern::Minus { left, .. } => infer_graph_pattern_types(left, types),
         GraphPattern::Union { inner } => inner
             .iter()
-            .map(|inner| infer_types(inner, types.clone(), with_optionals))
+            .map(|inner| infer_graph_pattern_types(inner, types.clone()))
             .reduce(|mut a, b| {
                 a.union_with(b);
                 a
@@ -90,15 +73,15 @@ fn infer_types(
             variable,
             expression,
         } => {
-            let mut types = infer_types(inner, types, with_optionals);
+            let mut types = infer_graph_pattern_types(inner, types);
             types.intersect_variable_with(variable, infer_expression_type(expression, &types));
             types
         }
-        GraphPattern::Filter { inner, .. } => infer_types(inner, types, with_optionals),
+        GraphPattern::Filter { inner, .. } => infer_graph_pattern_types(inner, types),
         GraphPattern::Project { inner, variables } => {
             // Only the projected variables are given to the sub-query and the input bindings are kept
             types.intersect_with(
-                infer_types(inner, types.restricted_to(variables), with_optionals)
+                infer_graph_pattern_types(inner, types.restricted_to(variables))
                     .restricted_to(variables),
             );
             types
@@ -106,13 +89,13 @@ fn infer_types(
         GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
         | GraphPattern::OrderBy { inner, .. }
-        | GraphPattern::Slice { inner, .. } => infer_types(inner, types, with_optionals),
+        | GraphPattern::Slice { inner, .. } => infer_graph_pattern_types(inner, types),
         GraphPattern::Group {
             inner,
             variables,
             aggregates,
         } => {
-            let mut types = infer_types(inner, types, with_optionals).restricted_to(variables);
+            let mut types = infer_graph_pattern_types(inner, types).restricted_to(variables);
             for (v, _) in aggregates {
                 types.set(v, VariableType::ANY); // TODO: guess from aggregate
             }
@@ -143,7 +126,7 @@ fn infer_types(
             silent,
         } => {
             let parent_types = types.clone();
-            let mut types = infer_types(inner, types, with_optionals);
+            let mut types = infer_graph_pattern_types(inner, types);
             if *silent {
                 // On failure, single empty solution
                 types.union_with(parent_types);
@@ -338,12 +321,26 @@ impl VariableTypes {
             .map_or(VariableType::UNDEF, |id| self.get_by_id(*id))
     }
 
+    pub fn id(&self, variable: &Variable) -> usize {
+        self.ids.borrow_mut().get_or_insert(variable)
+    }
+
+    /// If the variable with this id is always bound
+    pub fn is_bound(&self, id: usize) -> bool {
+        !self.get_by_id(id).undef
+    }
+
+    /// The ids of the variables that are always bound
+    pub fn bound_ids(&self) -> impl Iterator<Item = usize> {
+        (0..self.types.len()).filter(|id| self.is_bound(*id))
+    }
+
     fn get_by_id(&self, id: usize) -> VariableType {
         self.types.get(id).copied().unwrap_or(VariableType::UNDEF)
     }
 
     fn set(&mut self, variable: &Variable, t: VariableType) {
-        let id = self.ids.borrow_mut().get_or_insert(variable);
+        let id = self.id(variable);
         if id >= self.types.len() {
             self.types.resize(id + 1, VariableType::UNDEF);
         }
@@ -356,10 +353,6 @@ impl VariableTypes {
         self.common_variable_ids(other, input_types)
             .map(|id| ids.variables[id].clone())
             .collect()
-    }
-
-    pub fn count_common_variables(&self, other: &Self, input_types: &Self) -> usize {
-        self.common_variable_ids(other, input_types).count()
     }
 
     pub fn has_common_variables(&self, other: &Self, input_types: &Self) -> bool {

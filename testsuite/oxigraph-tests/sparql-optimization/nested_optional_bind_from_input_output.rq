@@ -6,7 +6,7 @@ SELECT ?g ?x ?v ?o WHERE {
         VALUES (?x ?v) { (ex:x 2) }
         OPTIONAL {
             ?x ex:p ?o .
-            OPTIONAL { VALUES () { () } BIND(?g AS ?v) }
+            LATERAL { VALUES () { () } OPTIONAL { VALUES () { () } BIND(?g AS ?v) } }
         }
     }
 }

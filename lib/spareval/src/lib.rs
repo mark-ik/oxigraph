@@ -34,8 +34,8 @@ use oxsdatatypes::{DateTime, DayTimeDuration, Float};
 use spargebra::Query;
 use spargebra::algebra::QueryDataset;
 use spargebra::term::{GroundQuadPattern, QuadPattern};
-use sparopt::Optimizer;
 use sparopt::algebra::GraphPattern;
+pub use sparopt::{QuadsEstimate, TermsEstimate};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -693,104 +693,51 @@ impl PreparedQuery<'_> {
         QueryExplanation,
     ) {
         let start_planning = Timer::now();
-        let (results, plan_node_with_stats, planning_duration) = match self.query {
-            Query::Select {
-                pattern, base_iri, ..
-            } => {
-                let mut pattern = GraphPattern::from(pattern);
-                scope_blank_node_labels(&mut pattern);
-                if !self.evaluator.without_optimizations {
-                    pattern = Optimizer::optimize_graph_pattern(pattern);
+        let (Query::Select {
+            pattern, base_iri, ..
+        }
+        | Query::Construct {
+            pattern, base_iri, ..
+        }
+        | Query::Describe {
+            pattern, base_iri, ..
+        }
+        | Query::Ask {
+            pattern, base_iri, ..
+        }) = self.query;
+        let evaluator = self
+            .evaluator
+            .simple_evaluator(dataset, self.dataset, base_iri, explain);
+        let mut pattern = GraphPattern::from(pattern);
+        scope_blank_node_labels(&mut pattern);
+        if let (Ok(evaluator), false) = (&evaluator, self.evaluator.without_optimizations) {
+            pattern = evaluator.optimize(pattern);
+        }
+        let planning_duration = start_planning.elapsed();
+        let (results, plan_node_with_stats) = match evaluator {
+            Ok(evaluator) => match self.query {
+                Query::Select { .. } => {
+                    let (results, explanation) =
+                        evaluator.evaluate_select(&pattern, self.substitutions);
+                    (results.map(QueryResults::Solutions), explanation)
                 }
-                let planning_duration = start_planning.elapsed();
-                let (results, explanation) =
-                    match self
-                        .evaluator
-                        .simple_evaluator(dataset, self.dataset, base_iri, explain)
-                    {
-                        Ok(evaluator) => evaluator.evaluate_select(&pattern, self.substitutions),
-                        Err(e) => (Err(e), Rc::new(EvalNodeWithStats::empty())),
-                    };
-                (
-                    results.map(QueryResults::Solutions),
-                    explanation,
-                    planning_duration,
-                )
-            }
-            Query::Ask {
-                pattern, base_iri, ..
-            } => {
-                let mut pattern = GraphPattern::from(pattern);
-                scope_blank_node_labels(&mut pattern);
-                if !self.evaluator.without_optimizations {
-                    pattern = Optimizer::optimize_graph_pattern(pattern);
+                Query::Ask { .. } => {
+                    let (results, explanation) =
+                        evaluator.evaluate_ask(&pattern, self.substitutions);
+                    (results.map(QueryResults::Boolean), explanation)
                 }
-                let planning_duration = start_planning.elapsed();
-                let (results, explanation) =
-                    match self
-                        .evaluator
-                        .simple_evaluator(dataset, self.dataset, base_iri, explain)
-                    {
-                        Ok(evaluator) => evaluator.evaluate_ask(&pattern, self.substitutions),
-                        Err(e) => (Err(e), Rc::new(EvalNodeWithStats::empty())),
-                    };
-                (
-                    results.map(QueryResults::Boolean),
-                    explanation,
-                    planning_duration,
-                )
-            }
-            Query::Construct {
-                template,
-                pattern,
-                base_iri,
-                ..
-            } => {
-                let mut pattern = GraphPattern::from(pattern);
-                scope_blank_node_labels(&mut pattern);
-                if !self.evaluator.without_optimizations {
-                    pattern = Optimizer::optimize_graph_pattern(pattern);
+                Query::Construct { template, .. } => {
+                    let (results, explanation) =
+                        evaluator.evaluate_construct(&pattern, template, self.substitutions);
+                    (results.map(QueryResults::Graph), explanation)
                 }
-                let planning_duration = start_planning.elapsed();
-                let (results, explanation) =
-                    match self
-                        .evaluator
-                        .simple_evaluator(dataset, self.dataset, base_iri, explain)
-                    {
-                        Ok(evaluator) => {
-                            evaluator.evaluate_construct(&pattern, template, self.substitutions)
-                        }
-                        Err(e) => (Err(e), Rc::new(EvalNodeWithStats::empty())),
-                    };
-                (
-                    results.map(QueryResults::Graph),
-                    explanation,
-                    planning_duration,
-                )
-            }
-            Query::Describe {
-                pattern, base_iri, ..
-            } => {
-                let mut pattern = GraphPattern::from(pattern);
-                scope_blank_node_labels(&mut pattern);
-                if !self.evaluator.without_optimizations {
-                    pattern = Optimizer::optimize_graph_pattern(pattern);
+                Query::Describe { .. } => {
+                    let (results, explanation) =
+                        evaluator.evaluate_describe(&pattern, self.substitutions);
+                    (results.map(QueryResults::Graph), explanation)
                 }
-                let planning_duration = start_planning.elapsed();
-                let (results, explanation) =
-                    match self
-                        .evaluator
-                        .simple_evaluator(dataset, self.dataset, base_iri, explain)
-                    {
-                        Ok(evaluator) => evaluator.evaluate_describe(&pattern, self.substitutions),
-                        Err(e) => (Err(e), Rc::new(EvalNodeWithStats::empty())),
-                    };
-                (
-                    results.map(QueryResults::Graph),
-                    explanation,
-                    planning_duration,
-                )
-            }
+            },
+            Err(e) => (Err(e), Rc::new(EvalNodeWithStats::empty())),
         };
         let explanation = QueryExplanation {
             inner: plan_node_with_stats,
@@ -881,15 +828,15 @@ impl PreparedDeleteInsertUpdate<'_> {
         self,
         dataset: impl QueryableDataset<'b>,
     ) -> Result<DeleteInsertIter<'b>, QueryEvaluationError> {
+        let evaluator =
+            self.evaluator
+                .simple_evaluator(dataset, self.dataset, &self.base_iri, false)?;
         let mut pattern = GraphPattern::from(self.pattern);
         scope_blank_node_labels(&mut pattern);
         if !self.evaluator.without_optimizations {
-            pattern = Optimizer::optimize_graph_pattern(pattern);
+            pattern = evaluator.optimize(pattern);
         }
-        let (solutions, _) = self
-            .evaluator
-            .simple_evaluator(dataset, self.dataset, &self.base_iri, false)?
-            .evaluate_select(&pattern, []);
+        let (solutions, _) = evaluator.evaluate_select(&pattern, []);
         Ok(DeleteInsertIter::new(
             solutions?,
             self.delete,

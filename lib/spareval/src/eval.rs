@@ -33,6 +33,7 @@ use sparopt::algebra::{
     AggregateExpression, Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm,
     MinusAlgorithm, OrderExpression,
 };
+use sparopt::{Optimizer, QuadsEstimate, Statistics};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fmt::Write;
@@ -304,6 +305,72 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
     }
 }
 
+impl<'a, D: QueryableDataset<'a>> Statistics for EvalDataset<'a, D> {
+    fn estimate_quads(
+        &self,
+        subject: Option<&Term>,
+        predicate: Option<&Term>,
+        object: Option<&Term>,
+        graph_name: Option<&GraphName>,
+    ) -> Option<QuadsEstimate> {
+        let internalize = |term: Option<&Term>| {
+            term.map(|term| self.internalize_term(term.clone()))
+                .transpose()
+                .ok()
+        };
+        let subject = internalize(subject)?;
+        let predicate = internalize(predicate)?;
+        let object = internalize(object)?;
+        let estimate = |graph_name: Option<Option<&D::InternalTerm>>| {
+            self.dataset.estimate_internal_quads(
+                subject.as_ref(),
+                predicate.as_ref(),
+                object.as_ref(),
+                graph_name,
+            )
+        };
+        let Some(graph_name) = graph_name else {
+            return match &self.specification.named {
+                Some(graph_names) => {
+                    estimate_graphs(graph_names, |name| estimate(Some(Some(name))))
+                }
+                None => estimate(None),
+            };
+        };
+        let graph_name = match graph_name {
+            GraphName::DefaultGraph => {
+                return match &self.specification.default {
+                    Some(graph_names) => {
+                        estimate_graphs(graph_names, |name| estimate(Some(name.as_ref())))
+                    }
+                    None => estimate(None),
+                };
+            }
+            GraphName::NamedNode(name) => internalize(Some(&name.clone().into()))??,
+            GraphName::BlankNode(name) => internalize(Some(&name.clone().into()))??,
+        };
+        if (self.specification.named.as_ref()).is_none_or(|names| names.contains(&graph_name)) {
+            estimate(Some(Some(&graph_name)))
+        } else {
+            Some(QuadsEstimate::default())
+        }
+    }
+}
+
+/// Only looks at some of the graphs if there are a lot of them
+fn estimate_graphs<T>(
+    graph_names: &[T],
+    estimate: impl Fn(&T) -> Option<QuadsEstimate>,
+) -> Option<QuadsEstimate> {
+    const MAX_GRAPHS: usize = 64;
+    let step = graph_names.len().div_ceil(MAX_GRAPHS).max(1);
+    let mut sum = QuadsEstimate::default();
+    for graph_name in graph_names.iter().step_by(step) {
+        sum += estimate(graph_name)?;
+    }
+    Some(sum * step)
+}
+
 impl<'a, D: QueryableDataset<'a>> Clone for EvalDataset<'a, D> {
     #[inline]
     fn clone(&self) -> Self {
@@ -465,6 +532,10 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             run_stats,
             explain,
         })
+    }
+
+    pub fn optimize(&self, pattern: GraphPattern) -> GraphPattern {
+        Optimizer::optimize_graph_pattern_with_statistics(pattern, &self.dataset)
     }
 
     pub fn evaluate_select(
