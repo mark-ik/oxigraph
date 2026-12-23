@@ -1,0 +1,6 @@
+{
+  "head": { "vars": ["a", "b", "c", "d"] },
+  "results": {
+    "bindings": []
+  }
+}

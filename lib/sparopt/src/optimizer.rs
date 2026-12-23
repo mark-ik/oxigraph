@@ -1,9 +1,13 @@
+#[cfg(feature = "sep-0006")]
+use crate::algebra::AggregateExpression;
 use crate::algebra::{
     Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm, MinusAlgorithm, OrderExpression,
 };
 use crate::type_inference::{
-    VariableType, VariableTypes, infer_expression_type, infer_graph_pattern_types,
+    VariableType, VariableTypes, infer_bound_variables, infer_expression_type,
+    infer_graph_pattern_types,
 };
+#[cfg(feature = "sep-0006")]
 use oxrdf::Variable;
 use oxrdf::vocab::rdf;
 use spargebra::algebra::PropertyPathExpression;
@@ -17,7 +21,7 @@ impl Optimizer {
         let input_types = VariableTypes::default();
         let pattern = Self::normalize_pattern(pattern, &input_types);
         let pattern = Self::push_graph(pattern, None, &input_types);
-        let pattern = Self::reorder_joins(pattern, &input_types);
+        let pattern = JoinPlanner::default().reorder_joins(pattern, &input_types, &input_types);
         Self::push_filters(pattern, Vec::new(), &input_types)
     }
 
@@ -64,14 +68,15 @@ impl Optimizer {
             } => {
                 let left = Self::normalize_pattern(*left, input_types);
                 let right = Self::normalize_pattern(*right, input_types);
-                let mut inner_types = infer_graph_pattern_types(&left, input_types.clone());
-                inner_types.intersect_with(infer_graph_pattern_types(&right, input_types.clone()));
-                GraphPattern::left_join(
-                    left,
-                    right,
-                    Self::normalize_expression(expression, &inner_types),
-                    algorithm,
-                )
+                let expression = if expression.effective_boolean_value().is_some() {
+                    expression // No need for type inference
+                } else {
+                    let mut inner_types = infer_graph_pattern_types(&left, input_types.clone());
+                    inner_types
+                        .intersect_with(infer_graph_pattern_types(&right, input_types.clone()));
+                    Self::normalize_expression(expression, &inner_types)
+                };
+                GraphPattern::left_join(left, right, expression, algorithm)
             }
             #[cfg(feature = "sep-0006")]
             GraphPattern::Lateral { left, right } => {
@@ -143,9 +148,10 @@ impl Optimizer {
                         .collect(),
                 )
             }
-            GraphPattern::Project { inner, variables } => {
-                GraphPattern::project(Self::normalize_pattern(*inner, input_types), variables)
-            }
+            GraphPattern::Project { inner, variables } => GraphPattern::project(
+                Self::normalize_pattern(*inner, &input_types.restricted_to(&variables)),
+                variables,
+            ),
             GraphPattern::Distinct { inner } => {
                 GraphPattern::distinct(Self::normalize_pattern(*inner, input_types))
             }
@@ -292,6 +298,13 @@ impl Optimizer {
                 right,
                 algorithm,
             } => {
+                if filters.is_empty() {
+                    return GraphPattern::join(
+                        Self::push_filters(*left, Vec::new(), input_types),
+                        Self::push_filters(*right, Vec::new(), input_types),
+                        algorithm,
+                    );
+                }
                 let left_types = infer_graph_pattern_types(&left, input_types.clone());
                 let right_types = infer_graph_pattern_types(&right, input_types.clone());
                 let mut left_filters = Vec::new();
@@ -324,29 +337,35 @@ impl Optimizer {
             }
             #[cfg(feature = "sep-0006")]
             GraphPattern::Lateral { left, right } => {
-                let left_types = infer_graph_pattern_types(&left, input_types.clone());
-                let mut left_filters = Vec::new();
-                let mut right_filters = Vec::new();
-                for filter in filters {
-                    let push_left = are_all_expression_variables_bound(&filter, &left_types);
-                    if push_left {
-                        left_filters.push(filter);
+                // We flatten the operation to not do again and again the inference on the left side
+                let mut first = *left;
+                let mut others = vec![*right];
+                while let GraphPattern::Lateral { left, right } = first {
+                    first = *left;
+                    others.push(*right);
+                }
+                let mut left_types = infer_graph_pattern_types(&first, input_types.clone());
+                let (left_filters, mut filters) = filters
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|f| are_all_expression_variables_bound(f, &left_types));
+                let mut output = Self::push_filters(first, left_filters, input_types);
+                while let Some(right) = others.pop() {
+                    // We filter as soon as all the variables are bound or at the end if some might stay unbound
+                    let types = infer_graph_pattern_types(&right, left_types.clone());
+                    let (right_filters, remaining_filters) = filters.into_iter().partition(|f| {
+                        others.is_empty() || are_all_expression_variables_bound(f, &types)
+                    });
+                    let right = Self::push_filters(right, right_filters, &left_types);
+                    output = if let GraphPattern::Filter { inner, expression } = right {
+                        // We prefer to have filter out of the lateral rather than inside the right part
+                        GraphPattern::filter(GraphPattern::lateral(output, *inner), expression)
                     } else {
-                        right_filters.push(filter);
-                    }
+                        GraphPattern::lateral(output, right)
+                    };
+                    filters = remaining_filters;
+                    left_types = types;
                 }
-                let left = Self::push_filters(*left, left_filters, input_types);
-                let right = Self::push_filters(*right, right_filters, &left_types);
-                if let GraphPattern::Filter {
-                    inner: inner_right,
-                    expression,
-                } = right
-                {
-                    // We prefer to have filter out of the lateral rather than inside the right part
-                    GraphPattern::filter(GraphPattern::lateral(left, *inner_right), expression)
-                } else {
-                    GraphPattern::lateral(left, right)
-                }
+                output
             }
             GraphPattern::LeftJoin {
                 left,
@@ -354,6 +373,14 @@ impl Optimizer {
                 expression,
                 algorithm,
             } => {
+                if filters.is_empty() && expression.effective_boolean_value().is_some() {
+                    return GraphPattern::left_join(
+                        Self::push_filters(*left, Vec::new(), input_types),
+                        Self::push_filters(*right, Vec::new(), input_types),
+                        expression,
+                        algorithm,
+                    );
+                }
                 let left_types = infer_graph_pattern_types(&left, input_types.clone());
                 let right_types = infer_graph_pattern_types(&right, input_types.clone());
                 let mut left_filters = Vec::new();
@@ -368,6 +395,7 @@ impl Optimizer {
                     }
                 }
                 let expression = if expression.effective_boolean_value().is_none()
+                    && !does_contain_exists_with_minus(&expression)
                     && (are_all_expression_variables_bound(&expression, &right_types)
                         || are_no_expression_variables_bound(&expression, &left_types))
                 {
@@ -448,12 +476,19 @@ impl Optimizer {
                 )
             }
             GraphPattern::Filter { inner, expression } => {
-                if let Expression::And(expressions) = expression {
-                    filters.extend(expressions)
+                let expressions = if let Expression::And(expressions) = expression {
+                    expressions
                 } else {
-                    filters.push(expression)
-                }
-                Self::push_filters(*inner, filters, input_types)
+                    vec![expression]
+                };
+                let (final_filters, inner_filters) = expressions
+                    .into_iter()
+                    .partition::<Vec<_>, _>(does_contain_exists_with_minus);
+                filters.extend(inner_filters);
+                GraphPattern::filter(
+                    Self::push_filters(*inner, filters, input_types),
+                    Expression::and_all(final_filters),
+                )
             }
             GraphPattern::Union { inner } => GraphPattern::union_all(
                 inner
@@ -497,7 +532,11 @@ impl Optimizer {
                 }
                 GraphPattern::filter(
                     GraphPattern::project(
-                        Self::push_filters(*inner, inner_filters, input_types),
+                        Self::push_filters(
+                            *inner,
+                            inner_filters,
+                            &input_types.restricted_to(&variables),
+                        ),
                         variables,
                     ),
                     Expression::and_all(final_filters),
@@ -701,13 +740,20 @@ impl Optimizer {
                 right,
                 algorithm,
             } => {
-                let left_variables = infer_graph_pattern_types(&left, input_types.clone());
-                let right_variables = infer_graph_pattern_types(&right, input_types.clone());
-                if left_variables
-                    .iter()
-                    .any(|(v, t)| !t.undef && !right_variables.get(v).undef)
-                {
-                    // We know we are not in the disjoint case, we can propagate
+                let can_push = if let Some(current_graph) = &current_graph {
+                    let right_types = infer_graph_pattern_types(&right, input_types.clone());
+                    infer_graph_pattern_types(&left, input_types.clone())
+                        .has_common_variables(&right_types, &VariableTypes::default())
+                        && if let NamedNodePattern::Variable(v) = current_graph {
+                            right_types.get(v) == VariableType::UNDEF
+                        } else {
+                            true
+                        }
+                } else {
+                    true
+                };
+                if can_push {
+                    // We know we are not in the disjoint case and the graph variable is not used in right, we can propagate
                     GraphPattern::minus(
                         Self::push_graph(*left, current_graph.clone(), input_types),
                         Self::push_graph(*right, current_graph, input_types),
@@ -729,7 +775,10 @@ impl Optimizer {
                 current_graph,
             ),
             GraphPattern::Project { inner, variables } => wrap_in_possible_graph(
-                GraphPattern::project(Self::push_graph(*inner, None, input_types), variables),
+                GraphPattern::project(
+                    Self::push_graph(*inner, None, &input_types.restricted_to(&variables)),
+                    variables,
+                ),
                 current_graph,
             ),
             GraphPattern::Distinct { inner } => {
@@ -768,8 +817,27 @@ impl Optimizer {
             ),
         }
     }
+}
 
-    fn reorder_joins(pattern: GraphPattern, input_types: &VariableTypes) -> GraphPattern {
+/// Chooses the order of the joins and how to do them
+#[derive(Default)]
+struct JoinPlanner {
+    #[cfg(feature = "sep-0006")]
+    failed_for_loop_optionals: usize,
+}
+
+impl JoinPlanner {
+    /// `input_types` are the types of the variables that are already bound.
+    /// `global_input_types` are the ones of them that the expressions are allowed to use.
+    /// The other ones are bound because of a for loop.
+    fn reorder_joins(
+        &mut self,
+        pattern: GraphPattern,
+        global_input_types: &VariableTypes,
+        input_types: &VariableTypes,
+    ) -> GraphPattern {
+        #[cfg(not(feature = "sep-0006"))]
+        let Self {} = self; // There is nothing to remember without for loops
         match pattern {
             GraphPattern::QuadPattern { .. }
             | GraphPattern::Path { .. }
@@ -783,141 +851,64 @@ impl Optimizer {
                         todo.push(*right);
                         todo.push(*left);
                     } else {
-                        to_reorder.push(Self::reorder_joins(e, input_types));
+                        to_reorder.push(self.reorder_joins(e, global_input_types, input_types));
                     }
                 }
 
-                // We do first type inference
-                let to_reorder_types = to_reorder
-                    .iter()
-                    .map(|p| infer_graph_pattern_types(p, input_types.clone()))
-                    .collect::<Vec<_>>();
-
                 // We do greedy join reordering
+                let mut to_reorder = to_reorder
+                    .into_iter()
+                    .map(|p| JoinElement::new(p, input_types))
+                    .collect::<Vec<_>>();
                 let mut output_cartesian_product_joins = Vec::new();
-                let mut not_yet_reordered_ids = vec![true; to_reorder.len()];
                 // We look for the next connected component to reorder and pick the smallest element
-                while let Some(next_entry_id) = not_yet_reordered_ids
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| **v)
-                    .map(|(i, _)| i)
-                    .min_by_key(|i| estimate_graph_pattern_size(&to_reorder[*i], input_types))
+                while let Some((next_entry_id, _)) =
+                    to_reorder.iter().enumerate().min_by_key(|(_, e)| e.size)
                 {
-                    not_yet_reordered_ids[next_entry_id] = false; // It's now done
-                    let mut output = to_reorder[next_entry_id].clone();
-                    let mut output_types = to_reorder_types[next_entry_id].clone();
+                    let mut output = to_reorder.remove(next_entry_id);
                     // We look for an other child to join with that does not blow up the join cost
-                    while let Some(next_id) = not_yet_reordered_ids
+                    while let Some((next_id, _)) = to_reorder
                         .iter()
                         .enumerate()
-                        .filter(|(_, v)| **v)
-                        .map(|(i, _)| i)
-                        .filter(|i| {
-                            has_common_variables(&output_types, &to_reorder_types[*i], input_types)
-                        })
-                        .min_by_key(|i| {
-                            // Estimation of the join cost
-                            if cfg!(feature = "sep-0006")
-                                && is_fit_for_for_loop_join(
-                                    &to_reorder[*i],
-                                    input_types,
-                                    &output_types,
-                                )
-                            {
-                                estimate_lateral_cost(
-                                    &output,
-                                    &output_types,
-                                    &to_reorder[*i],
-                                    input_types,
-                                )
-                            } else {
-                                estimate_join_cost(
-                                    &output,
-                                    &to_reorder[*i],
-                                    &JoinAlgorithm::HashBuildLeftProbeRight {
-                                        keys: join_key_variables(
-                                            &output_types,
-                                            &to_reorder_types[*i],
-                                            input_types,
-                                        ),
-                                    },
-                                    input_types,
-                                )
-                            }
+                        .filter(|(_, e)| output.types.has_common_variables(&e.types, input_types))
+                        .min_by_key(|(_, e)| {
+                            output.join_cost(
+                                e,
+                                #[cfg(feature = "sep-0006")]
+                                global_input_types,
+                                input_types,
+                            )
                         })
                     {
-                        not_yet_reordered_ids[next_id] = false; // It's now done
-                        let next = to_reorder[next_id].clone();
-                        #[cfg(feature = "sep-0006")]
-                        {
-                            output = if is_fit_for_for_loop_join(&next, input_types, &output_types)
-                            {
-                                GraphPattern::lateral(output, next)
-                            } else {
-                                GraphPattern::join(
-                                    output,
-                                    next,
-                                    JoinAlgorithm::HashBuildLeftProbeRight {
-                                        keys: join_key_variables(
-                                            &output_types,
-                                            &to_reorder_types[next_id],
-                                            input_types,
-                                        ),
-                                    },
-                                )
-                            };
-                        }
-                        #[cfg(not(feature = "sep-0006"))]
-                        {
-                            output = GraphPattern::join(
-                                output,
-                                next,
-                                JoinAlgorithm::HashBuildLeftProbeRight {
-                                    keys: join_key_variables(
-                                        &output_types,
-                                        &to_reorder_types[next_id],
-                                        input_types,
-                                    ),
-                                },
-                            );
-                        }
-                        output_types.intersect_with(to_reorder_types[next_id].clone());
+                        output = output.join(
+                            to_reorder.remove(next_id),
+                            #[cfg(feature = "sep-0006")]
+                            global_input_types,
+                            input_types,
+                        );
                     }
                     output_cartesian_product_joins.push(output);
                 }
                 output_cartesian_product_joins
                     .into_iter()
                     .reduce(|left, right| {
-                        let keys = join_key_variables(
-                            &infer_graph_pattern_types(&left, input_types.clone()),
-                            &infer_graph_pattern_types(&right, input_types.clone()),
-                            input_types,
-                        );
-                        if estimate_graph_pattern_size(&left, input_types)
-                            <= estimate_graph_pattern_size(&right, input_types)
-                        {
-                            GraphPattern::join(
-                                left,
-                                right,
-                                JoinAlgorithm::HashBuildLeftProbeRight { keys },
-                            )
+                        if left.size <= right.size {
+                            left.hash_join(right, input_types)
                         } else {
-                            GraphPattern::join(
-                                right,
-                                left,
-                                JoinAlgorithm::HashBuildLeftProbeRight { keys },
-                            )
+                            right.hash_join(left, input_types)
                         }
                     })
                     .unwrap()
+                    .pattern
             }
             #[cfg(feature = "sep-0006")]
             GraphPattern::Lateral { left, right } => {
+                let left_global_types =
+                    infer_graph_pattern_types(&left, global_input_types.clone());
                 let left_types = infer_graph_pattern_types(&left, input_types.clone());
                 GraphPattern::lateral(
-                    Self::reorder_joins(*left, input_types),
-                    Self::reorder_joins(*right, &left_types),
+                    self.reorder_joins(*left, global_input_types, input_types),
+                    self.reorder_joins(*right, &left_global_types, &left_types),
                 )
             }
             GraphPattern::LeftJoin {
@@ -926,107 +917,131 @@ impl Optimizer {
                 expression,
                 ..
             } => {
-                let left = Self::reorder_joins(*left, input_types);
-                let left_types = infer_graph_pattern_types(&left, input_types.clone());
-                #[cfg(feature = "sep-0006")]
-                {
-                    let initial_right_types =
-                        infer_graph_pattern_types(&right, input_types.clone());
-                    if has_common_variables(&left_types, &initial_right_types, input_types) {
-                        let lateral_cost = estimate_graph_pattern_size(&left, input_types)
-                            .saturating_mul(estimate_graph_pattern_size(&right, &left_types));
-                        let keys =
-                            join_key_variables(&left_types, &initial_right_types, input_types);
-                        let join_cost = estimate_graph_pattern_size(&left, input_types)
-                            .saturating_mul(estimate_graph_pattern_size(&right, input_types))
-                            .saturating_div(
-                                1_000_usize.saturating_pow(keys.len().try_into().unwrap()),
-                            );
-
-                        if lateral_cost <= join_cost.saturating_mul(100) {
-                            let right_for_lateral =
-                                Self::reorder_joins((*right).clone(), &left_types);
-                            if is_fit_for_for_loop_join(
-                                &right_for_lateral,
-                                input_types,
-                                &left_types,
-                            ) {
-                                return GraphPattern::lateral(
-                                    left,
-                                    GraphPattern::left_join(
-                                        GraphPattern::empty_singleton(),
-                                        right_for_lateral,
-                                        expression,
-                                        LeftJoinAlgorithm::HashBuildRightProbeLeft {
-                                            keys: Vec::new(),
-                                        },
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
-                let right = Self::reorder_joins(*right, input_types);
-                let right_types = infer_graph_pattern_types(&right, input_types.clone());
-                GraphPattern::left_join(
+                // We flatten the OPTIONALs that follow each other to not do again and again the inference on the left side
+                let mut first = *left;
+                let mut rights = vec![(*right, expression)];
+                while let GraphPattern::LeftJoin {
                     left,
                     right,
                     expression,
-                    LeftJoinAlgorithm::HashBuildRightProbeLeft {
-                        keys: join_key_variables(&left_types, &right_types, input_types),
-                    },
-                )
+                    ..
+                } = first
+                {
+                    rights.push((*right, expression));
+                    first = *left;
+                }
+                let mut left = self.reorder_joins(first, global_input_types, input_types);
+                let mut left_types = infer_graph_pattern_types(&left, input_types.clone());
+                let mut left_size = estimate_graph_pattern_size(&left, input_types);
+                while let Some((right, expression)) = rights.pop() {
+                    #[cfg(feature = "sep-0006")]
+                    if let Some(right) = self.plan_for_loop_optional(
+                        &right,
+                        &left_types,
+                        left_size,
+                        global_input_types,
+                        input_types,
+                    ) {
+                        let right = GraphPattern::left_join(
+                            GraphPattern::empty_singleton(),
+                            right,
+                            expression,
+                            LeftJoinAlgorithm::HashBuildRightProbeLeft { keys: Vec::new() },
+                        );
+                        if !rights.is_empty() {
+                            left_size = left_size
+                                .saturating_mul(estimate_graph_pattern_size(&right, &left_types));
+                            left_types = infer_graph_pattern_types(&right, left_types);
+                        }
+                        left = GraphPattern::lateral(left, right);
+                        continue;
+                    }
+                    let right = self.reorder_joins(right, global_input_types, input_types);
+                    let mut right_types = infer_graph_pattern_types(&right, input_types.clone());
+                    let keys = left_types.common_variables(&right_types, input_types);
+                    if !rights.is_empty() {
+                        left_size = max(
+                            left_size,
+                            estimate_hash_join_size(
+                                left_size,
+                                estimate_graph_pattern_size(&right, &right_types),
+                                keys.len(),
+                            ),
+                        );
+                        right_types.set_all_undef(); // Right might be unset
+                        left_types.intersect_with(right_types);
+                    }
+                    left = GraphPattern::left_join(
+                        left,
+                        right,
+                        expression,
+                        LeftJoinAlgorithm::HashBuildRightProbeLeft { keys },
+                    );
+                }
+                left
             }
             GraphPattern::Minus { left, right, .. } => {
-                let left = Self::reorder_joins(*left, input_types);
+                let left = self.reorder_joins(*left, global_input_types, input_types);
                 let left_types = infer_graph_pattern_types(&left, input_types.clone());
-                let right = Self::reorder_joins(*right, input_types);
+                let right = self.reorder_joins(*right, global_input_types, input_types);
                 let right_types = infer_graph_pattern_types(&right, input_types.clone());
                 GraphPattern::minus(
                     left,
                     right,
                     MinusAlgorithm::HashBuildRightProbeLeft {
-                        keys: join_key_variables(&left_types, &right_types, input_types),
+                        keys: left_types.common_variables(&right_types, input_types),
                     },
                 )
             }
-            GraphPattern::Graph { graph_name, inner } => {
-                GraphPattern::graph(Self::reorder_joins(*inner, input_types), graph_name)
-            }
+            GraphPattern::Graph { graph_name, inner } => GraphPattern::graph(
+                self.reorder_joins(*inner, global_input_types, input_types),
+                graph_name,
+            ),
             GraphPattern::Extend {
                 inner,
                 expression,
                 variable,
             } => GraphPattern::extend(
-                Self::reorder_joins(*inner, input_types),
+                self.reorder_joins(*inner, global_input_types, input_types),
                 variable,
                 expression,
             ),
-            GraphPattern::Filter { inner, expression } => {
-                GraphPattern::filter(Self::reorder_joins(*inner, input_types), expression)
-            }
+            GraphPattern::Filter { inner, expression } => GraphPattern::filter(
+                self.reorder_joins(*inner, global_input_types, input_types),
+                expression,
+            ),
             GraphPattern::Union { inner } => GraphPattern::union_all(
                 inner
                     .into_iter()
-                    .map(|c| Self::reorder_joins(c, input_types)),
+                    .map(|c| self.reorder_joins(c, global_input_types, input_types)),
             ),
             GraphPattern::Slice {
                 inner,
                 start,
                 length,
-            } => GraphPattern::slice(Self::reorder_joins(*inner, input_types), start, length),
+            } => GraphPattern::slice(
+                self.reorder_joins(*inner, global_input_types, input_types),
+                start,
+                length,
+            ),
             GraphPattern::Distinct { inner } => {
-                GraphPattern::distinct(Self::reorder_joins(*inner, input_types))
+                GraphPattern::distinct(self.reorder_joins(*inner, global_input_types, input_types))
             }
             GraphPattern::Reduced { inner } => {
-                GraphPattern::reduced(Self::reorder_joins(*inner, input_types))
+                GraphPattern::reduced(self.reorder_joins(*inner, global_input_types, input_types))
             }
-            GraphPattern::Project { inner, variables } => {
-                GraphPattern::project(Self::reorder_joins(*inner, input_types), variables)
-            }
-            GraphPattern::OrderBy { inner, expression } => {
-                GraphPattern::order_by(Self::reorder_joins(*inner, input_types), expression)
-            }
+            GraphPattern::Project { inner, variables } => GraphPattern::project(
+                self.reorder_joins(
+                    *inner,
+                    &global_input_types.restricted_to(&variables),
+                    &input_types.restricted_to(&variables),
+                ),
+                variables,
+            ),
+            GraphPattern::OrderBy { inner, expression } => GraphPattern::order_by(
+                self.reorder_joins(*inner, global_input_types, input_types),
+                expression,
+            ),
             GraphPattern::Service { .. } => {
                 // We don't do join reordering inside of SERVICE calls, we don't know about cardinalities
                 pattern
@@ -1036,93 +1051,213 @@ impl Optimizer {
                 variables,
                 aggregates,
             } => GraphPattern::group(
-                Self::reorder_joins(*inner, input_types),
+                self.reorder_joins(*inner, global_input_types, input_types),
                 variables,
                 aggregates,
             ),
         }
     }
+
+    /// Plans the right side of an OPTIONAL to evaluate it for each solution of the left side.
+    ///
+    /// Returns `None` if it is not possible or seems slower than a hash join.
+    #[cfg(feature = "sep-0006")]
+    fn plan_for_loop_optional(
+        &mut self,
+        right: &GraphPattern,
+        left_types: &VariableTypes,
+        left_size: usize,
+        global_input_types: &VariableTypes,
+        input_types: &VariableTypes,
+    ) -> Option<GraphPattern> {
+        // If the plan is not usable the right side is planned a second time.
+        // It might happen at each level of nested OPTIONALs, we need a limit to not be exponential.
+        const MAX_FAILURES: usize = 16;
+        if self.failed_for_loop_optionals >= MAX_FAILURES {
+            return None;
+        }
+
+        let right_types = infer_graph_pattern_types(right, input_types.clone());
+        let keys_count = left_types.count_common_variables(&right_types, input_types);
+        if keys_count == 0 {
+            return None;
+        }
+        let for_loop_cost =
+            left_size.saturating_mul(estimate_graph_pattern_size(right, left_types));
+        let join_cost = estimate_hash_join_size(
+            left_size,
+            estimate_graph_pattern_size(right, input_types),
+            keys_count,
+        );
+        if for_loop_cost > join_cost.saturating_mul(100)
+            || !might_be_fit_for_for_loop_join(right, left_types)
+        {
+            return None;
+        }
+
+        let right = self.reorder_joins(right.clone(), global_input_types, left_types);
+        if !is_fit_for_for_loop_join(&right, global_input_types, left_types) {
+            self.failed_for_loop_optionals += 1;
+            return None;
+        }
+        Some(right)
+    }
 }
 
+/// A pattern with what is needed to choose when to join it
+struct JoinElement {
+    pattern: GraphPattern,
+    types: VariableTypes,
+    /// Estimation of the number of solutions
+    size: usize,
+}
+
+impl JoinElement {
+    fn new(pattern: GraphPattern, input_types: &VariableTypes) -> Self {
+        Self {
+            types: infer_graph_pattern_types(&pattern, input_types.clone()),
+            size: estimate_graph_pattern_size(&pattern, input_types),
+            pattern,
+        }
+    }
+
+    /// Size of the join and, to still choose if it saturates, the part of it that depends on the other element
+    fn join_cost(
+        &self,
+        other: &Self,
+        #[cfg(feature = "sep-0006")] global_input_types: &VariableTypes,
+        input_types: &VariableTypes,
+    ) -> (usize, usize) {
+        #[cfg(feature = "sep-0006")]
+        if is_fit_for_for_loop_join(&other.pattern, global_input_types, &self.types) {
+            let other_size = estimate_graph_pattern_size(&other.pattern, &self.types);
+            return (self.size.saturating_mul(other_size), other_size);
+        }
+        let keys_count = self.types.count_common_variables(&other.types, input_types);
+        (
+            estimate_hash_join_size(self.size, other.size, keys_count),
+            estimate_hash_join_size(1, other.size, keys_count),
+        )
+    }
+
+    fn join(
+        self,
+        other: Self,
+        #[cfg(feature = "sep-0006")] global_input_types: &VariableTypes,
+        input_types: &VariableTypes,
+    ) -> Self {
+        #[cfg(feature = "sep-0006")]
+        if is_fit_for_for_loop_join(&other.pattern, global_input_types, &self.types) {
+            return Self {
+                size: self
+                    .size
+                    .saturating_mul(estimate_graph_pattern_size(&other.pattern, &self.types)),
+                types: infer_graph_pattern_types(&other.pattern, self.types),
+                pattern: GraphPattern::lateral(self.pattern, other.pattern),
+            };
+        }
+        self.hash_join(other, input_types)
+    }
+
+    fn hash_join(self, other: Self, input_types: &VariableTypes) -> Self {
+        let keys = self.types.common_variables(&other.types, input_types);
+        let mut types = self.types;
+        types.intersect_with(other.types);
+        Self {
+            size: estimate_hash_join_size(self.size, other.size, keys.len()),
+            types,
+            pattern: GraphPattern::join(
+                self.pattern,
+                other.pattern,
+                JoinAlgorithm::HashBuildLeftProbeRight { keys },
+            ),
+        }
+    }
+}
+
+/// Same as `is_fit_for_for_loop_join` but before the joins are planned.
+///
+/// It might accept patterns that are not fit but should not refuse fit ones.
+#[cfg(feature = "sep-0006")]
+fn might_be_fit_for_for_loop_join(pattern: &GraphPattern, entry_types: &VariableTypes) -> bool {
+    match pattern {
+        GraphPattern::Values { .. }
+        | GraphPattern::QuadPattern { .. }
+        | GraphPattern::Path { .. } => true,
+        GraphPattern::Join { .. } => {
+            let mut elements = Vec::new();
+            let mut todo = vec![pattern];
+            while let Some(e) = todo.pop() {
+                if let GraphPattern::Join { left, right, .. } = e {
+                    todo.push(right);
+                    todo.push(left);
+                } else {
+                    if !might_be_fit_for_for_loop_join(e, entry_types) {
+                        return false;
+                    }
+                    elements.push(infer_graph_pattern_types(e, entry_types.clone()));
+                }
+            }
+            // If some elements do not share any variable a cartesian product is required
+            let mut connected = elements.pop().unwrap();
+            while let Some(i) = elements
+                .iter()
+                .position(|e| connected.has_common_variables(e, entry_types))
+            {
+                connected.intersect_with(elements.swap_remove(i));
+            }
+            elements.is_empty()
+        }
+        GraphPattern::Lateral { left, right } => {
+            might_be_fit_for_for_loop_join(left, entry_types)
+                && might_be_fit_for_for_loop_join(
+                    right,
+                    &infer_graph_pattern_types(left, entry_types.clone()),
+                )
+        }
+        GraphPattern::Union { inner } => inner
+            .iter()
+            .all(|i| might_be_fit_for_for_loop_join(i, entry_types)),
+        GraphPattern::LeftJoin { left: inner, .. }
+        | GraphPattern::Filter { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::Graph { inner, .. } => might_be_fit_for_for_loop_join(inner, entry_types),
+        GraphPattern::Minus { .. }
+        | GraphPattern::Service { .. }
+        | GraphPattern::OrderBy { .. }
+        | GraphPattern::Distinct { .. }
+        | GraphPattern::Reduced { .. }
+        | GraphPattern::Slice { .. }
+        | GraphPattern::Project { .. }
+        | GraphPattern::Group { .. } => false,
+    }
+}
+
+/// If it is possible and not obviously slow to evaluate the pattern for each solution of the entry part instead of joining it with them.
+#[cfg(feature = "sep-0006")]
 fn is_fit_for_for_loop_join(
     pattern: &GraphPattern,
     global_input_types: &VariableTypes,
     entry_types: &VariableTypes,
 ) -> bool {
-    // TODO: think more about it
+    is_not_obviously_slow_in_for_loop(pattern)
+        && is_correct_in_for_loop(pattern, global_input_types, entry_types)
+}
+
+#[cfg(feature = "sep-0006")]
+fn is_not_obviously_slow_in_for_loop(pattern: &GraphPattern) -> bool {
     match pattern {
-        GraphPattern::Values { .. } | GraphPattern::QuadPattern { .. } => true,
-        GraphPattern::Path {
-            subject,
-            path,
-            object,
-        } => is_path_fit_for_for_loop_join(subject, path, object, entry_types),
-        #[cfg(feature = "sep-0006")]
+        GraphPattern::Values { .. }
+        | GraphPattern::QuadPattern { .. }
+        | GraphPattern::Path { .. } => true,
         GraphPattern::Lateral { left, right } => {
-            is_fit_for_for_loop_join(left, global_input_types, entry_types)
-                && is_fit_for_for_loop_join(right, global_input_types, entry_types)
+            is_not_obviously_slow_in_for_loop(left) && is_not_obviously_slow_in_for_loop(right)
         }
-        GraphPattern::LeftJoin {
-            left,
-            right,
-            expression,
-            ..
-        } => {
-            if !is_fit_for_for_loop_join(left, global_input_types, entry_types) {
-                return false;
-            }
-
-            // It is not ok to transform into for loop join if right binds a variable also bound by the entry part of the for loop join
-            let mut left_types = infer_graph_pattern_types(left, global_input_types.clone());
-            // Keep the global input types for expressions such as BIND(?input AS ?output).
-            // Only check variables used by right: other global input bindings pass through unchanged.
-            let right_types = infer_graph_pattern_types(right, global_input_types.clone());
-            let mut has_conflicting_variable = false;
-            right.lookup_used_variables(&mut |variable| {
-                has_conflicting_variable |= right_types.get(variable) != VariableType::UNDEF
-                    && left_types.get(variable).undef
-                    && entry_types.get(variable) != VariableType::UNDEF;
-            });
-            if has_conflicting_variable {
-                return false;
-            }
-
-            // We don't forget the final expression
-            left_types.intersect_with(right_types);
-            is_expression_fit_for_for_loop_join(expression, &left_types, entry_types)
-        }
-        GraphPattern::Union { inner } => inner
-            .iter()
-            .all(|i| is_fit_for_for_loop_join(i, global_input_types, entry_types)),
-        GraphPattern::Filter { inner, expression } => {
-            is_fit_for_for_loop_join(inner, global_input_types, entry_types)
-                && is_expression_fit_for_for_loop_join(
-                    expression,
-                    &infer_graph_pattern_types(inner, global_input_types.clone()),
-                    entry_types,
-                )
-        }
-        GraphPattern::Extend {
-            inner,
-            expression,
-            variable,
-        } => {
-            is_fit_for_for_loop_join(inner, global_input_types, entry_types)
-                && entry_types.get(variable) == VariableType::UNDEF
-                && is_expression_fit_for_for_loop_join(
-                    expression,
-                    &infer_graph_pattern_types(inner, global_input_types.clone()),
-                    entry_types,
-                )
-        }
-        GraphPattern::Graph { inner, graph_name } => {
-            is_fit_for_for_loop_join(inner, global_input_types, entry_types)
-                && if let NamedNodePattern::Variable(variable) = graph_name {
-                    entry_types.get(variable) == VariableType::UNDEF
-                } else {
-                    true
-                }
-        }
+        GraphPattern::Union { inner } => inner.iter().all(is_not_obviously_slow_in_for_loop),
+        GraphPattern::LeftJoin { left: inner, .. }
+        | GraphPattern::Filter { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::Graph { inner, .. } => is_not_obviously_slow_in_for_loop(inner),
         GraphPattern::Join { .. }
         | GraphPattern::Minus { .. }
         | GraphPattern::Service { .. }
@@ -1135,38 +1270,211 @@ fn is_fit_for_for_loop_join(
     }
 }
 
-fn is_path_fit_for_for_loop_join(
-    subject: &GroundTermPattern,
-    path: &PropertyPathExpression,
-    object: &GroundTermPattern,
+/// If evaluating the pattern with the variables of an entry solution already bound
+/// returns the same solutions as evaluating it without them and then joining with the entry solution.
+#[cfg(feature = "sep-0006")]
+fn is_correct_in_for_loop(
+    pattern: &GraphPattern,
+    global_input_types: &VariableTypes,
     entry_types: &VariableTypes,
 ) -> bool {
-    match path {
-        PropertyPathExpression::NamedNode(_)
-        | PropertyPathExpression::OneOrMore(_)
-        | PropertyPathExpression::NegatedPropertySet(_) => true,
-        PropertyPathExpression::Reverse(path) => {
-            is_path_fit_for_for_loop_join(object, path, subject, entry_types)
+    let is_unbound_in_entry = |v: &Variable| entry_types.get(v) == VariableType::UNDEF;
+    match pattern {
+        GraphPattern::Values { .. } | GraphPattern::QuadPattern { .. } => true,
+        GraphPattern::Path {
+            subject,
+            path,
+            object,
+        } => {
+            // A zero-length path returns the already bound terms even if they are not in the graph.
+            // It is only fine if one of the ends is always known.
+            !can_match_zero_length_path(path)
+                || is_term_pattern_bound(subject, &VariableTypes::default())
+                || is_term_pattern_bound(object, &VariableTypes::default())
+                || all_used_variables(pattern, is_unbound_in_entry)
         }
-        PropertyPathExpression::Sequence(l, r) => {
-            let whatever = Variable::new_unchecked("#intermediate#").into();
-            is_path_fit_for_for_loop_join(subject, l, &whatever, entry_types)
-                || is_path_fit_for_for_loop_join(&whatever, r, subject, entry_types)
+        GraphPattern::Join { left, right, .. } => {
+            is_correct_in_for_loop(left, global_input_types, entry_types)
+                && is_correct_in_for_loop(right, global_input_types, entry_types)
         }
-        PropertyPathExpression::Alternative(l, r) => {
-            is_path_fit_for_for_loop_join(subject, l, object, entry_types)
-                && is_path_fit_for_for_loop_join(subject, r, object, entry_types)
-        }
-        PropertyPathExpression::ZeroOrMore(_) | PropertyPathExpression::ZeroOrOne(_) => {
-            // We don't want to set the left or right side of the zero or ... path because it could be returned in the result set even if it is not supported in the graph
-            if let (GroundTermPattern::Variable(subject), GroundTermPattern::Variable(object)) =
-                (subject, object)
-            {
-                entry_types.get(subject) == VariableType::UNDEF
-                    && entry_types.get(object) == VariableType::UNDEF
-            } else {
-                true
+        GraphPattern::Lateral { .. } => {
+            // We flatten the operation to not do again and again the inference on the left side
+            let mut first = pattern;
+            let mut others = Vec::new();
+            while let GraphPattern::Lateral { left, right } = first {
+                first = left;
+                others.push(&**right);
             }
+            if !is_correct_in_for_loop(first, global_input_types, entry_types) {
+                return false;
+            }
+            let mut input_types = global_input_types.clone();
+            for other in others.into_iter().rev() {
+                input_types = infer_graph_pattern_types(first, input_types);
+                if !is_correct_in_for_loop(other, &input_types, entry_types) {
+                    return false;
+                }
+                first = other;
+            }
+            true
+        }
+        GraphPattern::LeftJoin {
+            left,
+            right,
+            expression,
+            ..
+        } => {
+            if !is_correct_in_for_loop(left, global_input_types, entry_types)
+                || !is_correct_in_for_loop(right, global_input_types, entry_types)
+            {
+                return false;
+            }
+            let mut left_types = infer_graph_pattern_types(left, global_input_types.clone());
+            // Keep the global input types for expressions such as BIND(?input AS ?output).
+            // Only check variables used by right: other global input bindings pass through unchanged.
+            let right_types = infer_graph_pattern_types(right, global_input_types.clone());
+            if might_entry_hide_matches(&left_types, right, &right_types, entry_types) {
+                return false;
+            }
+            // We don't forget the final expression
+            left_types.intersect_with(right_types);
+            is_expression_correct_in_for_loop(expression, &left_types, entry_types)
+        }
+        GraphPattern::Minus {
+            left,
+            right,
+            algorithm: MinusAlgorithm::HashBuildRightProbeLeft { keys },
+        } => {
+            // Without keys, we need to know at evaluation time if both sides bind a same variable and the entry variables would count
+            (!keys.is_empty() || !entry_types.has_bound_variables())
+                && is_correct_in_for_loop(left, global_input_types, entry_types)
+                && is_correct_in_for_loop(right, global_input_types, entry_types)
+                && !might_entry_hide_matches(
+                    &infer_graph_pattern_types(left, global_input_types.clone()),
+                    right,
+                    &infer_graph_pattern_types(right, global_input_types.clone()),
+                    entry_types,
+                )
+        }
+        GraphPattern::Union { inner } => inner
+            .iter()
+            .all(|i| is_correct_in_for_loop(i, global_input_types, entry_types)),
+        GraphPattern::Filter { inner, expression } => {
+            is_correct_in_for_loop(inner, global_input_types, entry_types)
+                && is_expression_correct_in_for_loop(
+                    expression,
+                    &infer_graph_pattern_types(inner, global_input_types.clone()),
+                    entry_types,
+                )
+        }
+        GraphPattern::Extend {
+            inner,
+            expression,
+            variable,
+        } => {
+            is_unbound_in_entry(variable)
+                && is_correct_in_for_loop(inner, global_input_types, entry_types)
+                && is_expression_correct_in_for_loop(
+                    expression,
+                    &infer_graph_pattern_types(inner, global_input_types.clone()),
+                    entry_types,
+                )
+        }
+        GraphPattern::Graph { inner, graph_name } => {
+            is_correct_in_for_loop(inner, global_input_types, entry_types)
+                && is_named_node_pattern_unbound(graph_name, entry_types)
+        }
+        GraphPattern::Service { name, .. } => is_named_node_pattern_unbound(name, entry_types),
+        GraphPattern::OrderBy { inner, .. } | GraphPattern::Reduced { inner } => {
+            is_correct_in_for_loop(inner, global_input_types, entry_types)
+        }
+        GraphPattern::Distinct { inner } => {
+            // Two solutions might become the same if the entry binds a variable that is not always bound
+            let inner_types = infer_graph_pattern_types(inner, global_input_types.clone());
+            is_correct_in_for_loop(inner, global_input_types, entry_types)
+                && all_used_variables(inner, |v| {
+                    let t = inner_types.get(v);
+                    is_unbound_in_entry(v) || !t.undef || t == VariableType::UNDEF
+                })
+        }
+        GraphPattern::Slice { inner, .. } => {
+            is_correct_in_for_loop(inner, global_input_types, entry_types)
+                && all_used_variables(inner, is_unbound_in_entry)
+        }
+        GraphPattern::Project { inner, variables } => {
+            // The other variables are not visible from the inner pattern
+            is_correct_in_for_loop(
+                inner,
+                &global_input_types.restricted_to(variables),
+                &entry_types.restricted_to(variables),
+            )
+        }
+        GraphPattern::Group {
+            inner,
+            variables,
+            aggregates,
+        } => {
+            // The entry variables can only remove complete groups
+            let inner_types = infer_graph_pattern_types(inner, global_input_types.clone());
+            is_correct_in_for_loop(inner, global_input_types, entry_types)
+                && all_used_variables(inner, |v| {
+                    is_unbound_in_entry(v) || variables.contains(v) && !inner_types.get(v).undef
+                })
+                && aggregates.iter().all(|(_, aggregate)| match aggregate {
+                    AggregateExpression::CountSolutions { .. } => true,
+                    AggregateExpression::FunctionCall { expr, .. } => {
+                        is_expression_correct_in_for_loop(expr, &inner_types, entry_types)
+                    }
+                })
+        }
+    }
+}
+
+/// If a solution of right that is compatible with a solution of left might be missing because it is not compatible with the entry solution.
+#[cfg(feature = "sep-0006")]
+fn might_entry_hide_matches(
+    left_types: &VariableTypes,
+    right: &GraphPattern,
+    right_types: &VariableTypes,
+    entry_types: &VariableTypes,
+) -> bool {
+    !all_used_variables(right, |v| {
+        right_types.get(v) == VariableType::UNDEF
+            || !left_types.get(v).undef
+            || entry_types.get(v) == VariableType::UNDEF
+    })
+}
+
+#[cfg(feature = "sep-0006")]
+fn all_used_variables(pattern: &GraphPattern, predicate: impl Fn(&Variable) -> bool) -> bool {
+    let mut result = true;
+    pattern.lookup_used_variables(&mut |v| result = result && predicate(v));
+    result
+}
+
+#[cfg(feature = "sep-0006")]
+fn is_named_node_pattern_unbound(pattern: &NamedNodePattern, types: &VariableTypes) -> bool {
+    match pattern {
+        NamedNodePattern::NamedNode(_) => true,
+        NamedNodePattern::Variable(v) => types.get(v) == VariableType::UNDEF,
+    }
+}
+
+#[cfg(feature = "sep-0006")]
+fn can_match_zero_length_path(path: &PropertyPathExpression) -> bool {
+    match path {
+        PropertyPathExpression::NamedNode(_) | PropertyPathExpression::NegatedPropertySet(_) => {
+            false
+        }
+        PropertyPathExpression::ZeroOrMore(_) | PropertyPathExpression::ZeroOrOne(_) => true,
+        PropertyPathExpression::Reverse(p) | PropertyPathExpression::OneOrMore(p) => {
+            can_match_zero_length_path(p)
+        }
+        PropertyPathExpression::Sequence(a, b) => {
+            can_match_zero_length_path(a) && can_match_zero_length_path(b)
+        }
+        PropertyPathExpression::Alternative(a, b) => {
+            can_match_zero_length_path(a) || can_match_zero_length_path(b)
         }
     }
 }
@@ -1191,7 +1499,8 @@ fn are_no_expression_variables_bound(
         .all(|v| variable_types.get(v) == VariableType::UNDEF)
 }
 
-fn is_expression_fit_for_for_loop_join(
+#[cfg(feature = "sep-0006")]
+fn is_expression_correct_in_for_loop(
     expression: &Expression,
     input_types: &VariableTypes,
     entry_types: &VariableTypes,
@@ -1206,7 +1515,7 @@ fn is_expression_fit_for_for_loop_join(
         | Expression::Coalesce(inner)
         | Expression::FunctionCall(_, inner) => inner
             .iter()
-            .all(|e| is_expression_fit_for_for_loop_join(e, input_types, entry_types)),
+            .all(|e| is_expression_correct_in_for_loop(e, input_types, entry_types)),
         Expression::Equal(a, b)
         | Expression::SameTerm(a, b)
         | Expression::Greater(a, b)
@@ -1217,43 +1526,23 @@ fn is_expression_fit_for_for_loop_join(
         | Expression::Subtract(a, b)
         | Expression::Multiply(a, b)
         | Expression::Divide(a, b) => {
-            is_expression_fit_for_for_loop_join(a, input_types, entry_types)
-                && is_expression_fit_for_for_loop_join(b, input_types, entry_types)
+            is_expression_correct_in_for_loop(a, input_types, entry_types)
+                && is_expression_correct_in_for_loop(b, input_types, entry_types)
         }
         Expression::UnaryPlus(e) | Expression::UnaryMinus(e) | Expression::Not(e) => {
-            is_expression_fit_for_for_loop_join(e, input_types, entry_types)
+            is_expression_correct_in_for_loop(e, input_types, entry_types)
         }
         Expression::If(a, b, c) => {
-            is_expression_fit_for_for_loop_join(a, input_types, entry_types)
-                && is_expression_fit_for_for_loop_join(b, input_types, entry_types)
-                && is_expression_fit_for_for_loop_join(c, input_types, entry_types)
+            is_expression_correct_in_for_loop(a, input_types, entry_types)
+                && is_expression_correct_in_for_loop(b, input_types, entry_types)
+                && is_expression_correct_in_for_loop(c, input_types, entry_types)
         }
-        Expression::Exists(inner) => is_fit_for_for_loop_join(inner, input_types, entry_types),
+        Expression::Exists(inner) => {
+            all_used_variables(inner, |v| {
+                !input_types.get(v).undef || entry_types.get(v) == VariableType::UNDEF
+            }) && is_correct_in_for_loop(inner, input_types, entry_types)
+        }
     }
-}
-
-fn has_common_variables(
-    left: &VariableTypes,
-    right: &VariableTypes,
-    input_types: &VariableTypes,
-) -> bool {
-    // TODO: we should be smart and count as shared variables FILTER(?a = ?b)
-    left.iter().any(|(variable, left_type)| {
-        !left_type.undef && !right.get(variable).undef && input_types.get(variable).undef
-    })
-}
-
-fn join_key_variables(
-    left: &VariableTypes,
-    right: &VariableTypes,
-    input_types: &VariableTypes,
-) -> Vec<Variable> {
-    left.iter()
-        .filter(|(variable, left_type)| {
-            !left_type.undef && !right.get(variable).undef && input_types.get(variable).undef
-        })
-        .map(|(variable, _)| variable.clone())
-        .collect()
 }
 
 fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTypes) -> usize {
@@ -1299,7 +1588,13 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
             left,
             right,
             algorithm,
-        } => estimate_join_cost(left, right, algorithm, input_types),
+        } => match algorithm {
+            JoinAlgorithm::HashBuildLeftProbeRight { keys } => estimate_hash_join_size(
+                estimate_graph_pattern_size(left, input_types),
+                estimate_graph_pattern_size(right, input_types),
+                keys.len(),
+            ),
+        },
         GraphPattern::LeftJoin {
             left,
             right,
@@ -1310,22 +1605,34 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
                 let left_size = estimate_graph_pattern_size(left, input_types);
                 max(
                     left_size,
-                    left_size
-                        .saturating_mul(estimate_graph_pattern_size(
+                    estimate_hash_join_size(
+                        left_size,
+                        estimate_graph_pattern_size(
                             right,
-                            &infer_graph_pattern_types(right, input_types.clone()),
-                        ))
-                        .saturating_div(1_000_usize.saturating_pow(keys.len().try_into().unwrap())),
+                            &infer_bound_variables(right, input_types.clone()),
+                        ),
+                        keys.len(),
+                    ),
                 )
             }
         },
         #[cfg(feature = "sep-0006")]
-        GraphPattern::Lateral { left, right } => estimate_lateral_cost(
-            left,
-            &infer_graph_pattern_types(left, input_types.clone()),
-            right,
-            input_types,
-        ),
+        GraphPattern::Lateral { .. } => {
+            // We flatten the operation to not do again and again the inference on the left side
+            let mut first = pattern;
+            let mut others = Vec::new();
+            while let GraphPattern::Lateral { left, right } = first {
+                first = left;
+                others.push(right);
+            }
+            let mut size = estimate_graph_pattern_size(first, input_types);
+            let mut types = infer_bound_variables(first, input_types.clone());
+            for other in others.into_iter().rev() {
+                size = size.saturating_mul(estimate_graph_pattern_size(other, &types));
+                types = infer_bound_variables(other, types);
+            }
+            size
+        }
         GraphPattern::Union { inner } => inner
             .iter()
             .map(|inner| estimate_graph_pattern_size(inner, input_types))
@@ -1354,29 +1661,10 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
     }
 }
 
-fn estimate_join_cost(
-    left: &GraphPattern,
-    right: &GraphPattern,
-    algorithm: &JoinAlgorithm,
-    input_types: &VariableTypes,
-) -> usize {
-    match algorithm {
-        JoinAlgorithm::HashBuildLeftProbeRight { keys } => {
-            estimate_graph_pattern_size(left, input_types)
-                .saturating_mul(estimate_graph_pattern_size(right, input_types))
-                .saturating_div(1_000_usize.saturating_pow(keys.len().try_into().unwrap()))
-        }
-    }
-}
-
-fn estimate_lateral_cost(
-    left: &GraphPattern,
-    left_types: &VariableTypes,
-    right: &GraphPattern,
-    input_types: &VariableTypes,
-) -> usize {
-    estimate_graph_pattern_size(left, input_types)
-        .saturating_mul(estimate_graph_pattern_size(right, left_types))
+fn estimate_hash_join_size(left_size: usize, right_size: usize, keys_count: usize) -> usize {
+    left_size
+        .saturating_mul(right_size)
+        .saturating_div(1_000_usize.saturating_pow(keys_count.try_into().unwrap()))
 }
 
 fn estimate_triple_pattern_size(
@@ -1476,8 +1764,60 @@ fn wrap_in_possible_graph(
 }
 
 fn does_contain_exists(expression: &Expression) -> bool {
+    does_contain_exists_matching(expression, |_| true)
+}
+
+/// MINUS checks if there are variables bound on both sides and it includes the ones bound outside of EXISTS.
+/// So, the result might change if the expression is evaluated when less variables are bound, even if they are not used.
+fn does_contain_exists_with_minus(expression: &Expression) -> bool {
+    does_contain_exists_matching(expression, does_contain_minus)
+}
+
+fn does_contain_minus(pattern: &GraphPattern) -> bool {
+    match pattern {
+        GraphPattern::Values { .. }
+        | GraphPattern::QuadPattern { .. }
+        | GraphPattern::Path { .. }
+        | GraphPattern::Service { .. } => false,
+        GraphPattern::Minus { .. } => true,
+        GraphPattern::Join { left, right, .. } => {
+            does_contain_minus(left) || does_contain_minus(right)
+        }
+        #[cfg(feature = "sep-0006")]
+        GraphPattern::Lateral { left, right } => {
+            does_contain_minus(left) || does_contain_minus(right)
+        }
+        GraphPattern::LeftJoin {
+            left,
+            right,
+            expression,
+            ..
+        } => {
+            does_contain_minus(left)
+                || does_contain_minus(right)
+                || does_contain_exists_with_minus(expression)
+        }
+        GraphPattern::Union { inner } => inner.iter().any(does_contain_minus),
+        GraphPattern::Filter { inner, expression }
+        | GraphPattern::Extend {
+            inner, expression, ..
+        } => does_contain_minus(inner) || does_contain_exists_with_minus(expression),
+        GraphPattern::Graph { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Distinct { inner }
+        | GraphPattern::Reduced { inner }
+        | GraphPattern::Slice { inner, .. }
+        | GraphPattern::Project { inner, .. }
+        | GraphPattern::Group { inner, .. } => does_contain_minus(inner),
+    }
+}
+
+fn does_contain_exists_matching(
+    expression: &Expression,
+    matches: fn(&GraphPattern) -> bool,
+) -> bool {
     match expression {
-        Expression::Exists(_) => true,
+        Expression::Exists(pattern) => matches(pattern),
         Expression::NamedNode(_)
         | Expression::Literal(_)
         | Expression::Variable(_)
@@ -1485,7 +1825,9 @@ fn does_contain_exists(expression: &Expression) -> bool {
         Expression::Or(e)
         | Expression::And(e)
         | Expression::Coalesce(e)
-        | Expression::FunctionCall(_, e) => e.iter().any(does_contain_exists),
+        | Expression::FunctionCall(_, e) => {
+            e.iter().any(|e| does_contain_exists_matching(e, matches))
+        }
         Expression::Equal(l, r)
         | Expression::SameTerm(l, r)
         | Expression::Greater(l, r)
@@ -1495,12 +1837,16 @@ fn does_contain_exists(expression: &Expression) -> bool {
         | Expression::Add(l, r)
         | Expression::Subtract(l, r)
         | Expression::Multiply(l, r)
-        | Expression::Divide(l, r) => does_contain_exists(l) || does_contain_exists(r),
+        | Expression::Divide(l, r) => {
+            does_contain_exists_matching(l, matches) || does_contain_exists_matching(r, matches)
+        }
         Expression::UnaryPlus(e) | Expression::UnaryMinus(e) | Expression::Not(e) => {
-            does_contain_exists(e)
+            does_contain_exists_matching(e, matches)
         }
         Expression::If(a, b, c) => {
-            does_contain_exists(a) || does_contain_exists(b) || does_contain_exists(c)
+            does_contain_exists_matching(a, matches)
+                || does_contain_exists_matching(b, matches)
+                || does_contain_exists_matching(c, matches)
         }
     }
 }

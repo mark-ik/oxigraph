@@ -1,0 +1,6 @@
+PREFIX : <http://example.com/>
+
+SELECT * WHERE {
+    ?s ?p :o .
+    ?p (:q*)+ ?x # :p is not a node of the graph
+}

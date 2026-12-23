@@ -1,0 +1,6 @@
+PREFIX : <http://example.com/>
+
+SELECT * WHERE {
+    BIND(1 AS ?x)
+    FILTER NOT EXISTS { MINUS { ?s :p ?o } } # ?x is bound on both sides of MINUS
+}

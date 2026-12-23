@@ -1,0 +1,7 @@
+PREFIX : <http://example.com/>
+
+SELECT * WHERE {
+    ?c :p ?a .
+    OPTIONAL { ?x :r ?y MINUS { ?a :s ?z } } # MINUS does not remove anything: there are no common variables
+    ?a :q :o # Selective, so it is evaluated first
+}

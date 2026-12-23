@@ -1,0 +1,7 @@
+PREFIX : <http://example.com/>
+
+SELECT * WHERE {
+    ?a :p ?b .
+    OPTIONAL { { SELECT ?a WHERE { ?a :q ?c } ORDER BY ?a LIMIT 1 } ?x :r ?y }
+    ?a :s :o # Selective, so it is evaluated first
+}

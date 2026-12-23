@@ -1,0 +1,7 @@
+PREFIX : <http://example.com/>
+
+SELECT * WHERE {
+    ?s :p ?o .
+    OPTIONAL { BIND(isIRI(?o) AS ?x) } # ?o is not bound here
+    ?o :q :z # Selective, so it is evaluated first
+}

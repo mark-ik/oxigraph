@@ -53,6 +53,13 @@
     :implicit_grouping_on_empty
     :boolean_comparison
     :negated_property_set_multiple_matches
+    :exists_scope_in_join
+    :bind_scope_in_optional
+    :minus_in_optional
+    :minus_in_exists_after_bind
+    :minus_in_graph
+    :zero_length_path_in_join
+    :limit_in_optional
     ) .
 
 :eq_dirLangString rdf:type mf:QueryEvaluationTest ;
@@ -277,3 +284,38 @@
     mf:name "A negated property set returns a single solution even if multiple predicates match" ;
     mf:action [ qt:query <negated_property_set_multiple_matches.rq> ; qt:data <negated_property_set_multiple_matches.ttl> ] ;
     mf:result <negated_property_set_multiple_matches.srj> .
+
+:exists_scope_in_join rdf:type mf:QueryEvaluationTest ;
+    mf:name "Variables bound outside of the group are not visible from EXISTS even if a join is done with a for loop" ;
+    mf:action [ qt:query <exists_scope_in_join.rq> ; qt:data <exists_scope_in_join.ttl> ] ;
+    mf:result <exists_scope_in_join.srj> .
+
+:bind_scope_in_optional rdf:type mf:QueryEvaluationTest ;
+    mf:name "Variables bound outside of OPTIONAL are not visible from BIND even if a join is done with a for loop" ;
+    mf:action [ qt:query <bind_scope_in_optional.rq> ; qt:data <bind_scope_in_optional.ttl> ] ;
+    mf:result <bind_scope_in_optional.srj> .
+
+:minus_in_optional rdf:type mf:QueryEvaluationTest ;
+    mf:name "Variables bound outside of OPTIONAL are not common variables of the sides of MINUS" ;
+    mf:action [ qt:query <minus_in_optional.rq> ; qt:data <minus_in_optional.ttl> ] ;
+    mf:result <minus_in_optional.srj> .
+
+:minus_in_exists_after_bind rdf:type mf:QueryEvaluationTest ;
+    mf:name "MINUS inside of EXISTS depends on the variables bound by BIND" ;
+    mf:action [ qt:query <minus_in_exists_after_bind.rq> ; qt:data <minus_in_exists_after_bind.ttl> ] ;
+    mf:result <minus_in_exists_after_bind.srj> .
+
+:minus_in_graph rdf:type mf:QueryEvaluationTest ;
+    mf:name "The variable of the enclosing GRAPH is not bound inside of MINUS" ;
+    mf:action [ qt:query <minus_in_graph.rq> ; qt:graphData <minus_in_graph.ttl> ] ;
+    mf:result <minus_in_graph.srx> .
+
+:zero_length_path_in_join rdf:type mf:QueryEvaluationTest ;
+    mf:name "The ends of a zero-length path must be in the graph even if the path is repeated and joined" ;
+    mf:action [ qt:query <zero_length_path_in_join.rq> ; qt:data <zero_length_path_in_join.ttl> ] ;
+    mf:result <zero_length_path_in_join.srj> .
+
+:limit_in_optional rdf:type mf:QueryEvaluationTest ;
+    mf:name "LIMIT in a sub-query of OPTIONAL is applied before the join" ;
+    mf:action [ qt:query <limit_in_optional.rq> ; qt:data <limit_in_optional.ttl> ] ;
+    mf:result <limit_in_optional.srj> .

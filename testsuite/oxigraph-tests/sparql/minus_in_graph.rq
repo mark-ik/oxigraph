@@ -1,0 +1,5 @@
+PREFIX : <http://example.com/>
+
+SELECT ?s WHERE {
+    GRAPH ?g { ?s :p ?o MINUS { ?s :q ?g } } # Inside of MINUS ?g is any object, not only the name of the graph
+}

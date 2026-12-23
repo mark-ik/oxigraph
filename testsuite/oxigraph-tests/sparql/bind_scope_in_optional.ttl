@@ -1,0 +1,4 @@
+@prefix : <http://example.com/> .
+
+:s :p :o .
+:o :q :z .
