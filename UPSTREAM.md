@@ -79,6 +79,7 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 035b0ae3 | none | The errors in EXISTS and OFFSET are returned, see below. |
 | 0501bebc | none | The testsuite handlers of the negative evaluation tests, removed by fdc32b5a. |
 | 00d517bd | e0f286b0 (its test only) | Zero-length paths are not used in a for loop join with a bound end. |
+| 59fc6c76 | none | The smallest negative floats and doubles are written without a failure; e4f7f0cd left the buffer one byte short. |
 
 ## Re-expressed fixes
 
