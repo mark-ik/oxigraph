@@ -87,6 +87,7 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 0b80c957 | none | For loop joins check the cancellation token. |
 | 68fc8ac0 | none | EXISTS is evaluated after the other operands of `&&` and `\|\|`. |
 | 65d33708 | 6b243ab1, 6caac536, aadee626 (in part) | Joins are ordered by their estimated cost, see below. |
+| 6cc6bba4 | none | `ExpressionTerm::from_typed_literal`: a value from the text of a literal. |
 
 ## Re-expressed fixes
 
