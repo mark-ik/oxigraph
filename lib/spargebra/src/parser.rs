@@ -2217,7 +2217,9 @@ parser! {
             #[cfg(not(feature = "sparql-12"))]{Err("Triple terms are only available in SPARQL 1.2")}
         }
 
-        rule ExprTripleTermSubject() -> Expression = ExprTripleTermObject()
+        rule ExprTripleTermSubject() -> Expression =
+            i:iri() { i.into() } /
+            v:Var() { v.into() }
 
         rule ExprTripleTermObject() -> Expression =
             ExprTripleTerm() /
