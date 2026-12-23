@@ -124,6 +124,24 @@ impl QuerySolution {
         &self.values
     }
 
+    /// Returns the values bound to each variables in the row, without copying them.
+    ///
+    /// ```
+    /// use oxrdf::{Literal, Variable};
+    /// use sparesults::QuerySolution;
+    ///
+    /// let solution = QuerySolution::from((
+    ///     vec![Variable::new("foo")?, Variable::new("bar")?],
+    ///     vec![Some(Literal::from(1).into()), None],
+    /// ));
+    /// assert_eq!(solution.into_values(), [Some(Literal::from(1).into()), None]);
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    #[inline]
+    pub fn into_values(self) -> Vec<Option<Term>> {
+        self.values
+    }
+
     /// Returns the ordered slice of the solution variables, bound or not.
     ///
     /// ```
