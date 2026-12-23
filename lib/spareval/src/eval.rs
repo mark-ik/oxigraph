@@ -33,11 +33,11 @@ use sparopt::algebra::{
     AggregateExpression, Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm,
     MinusAlgorithm, OrderExpression,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
-use std::iter::{Peekable, empty, once};
+use std::iter::{Peekable, empty, from_fn, once};
 use std::marker::PhantomData;
 use std::mem::take;
 use std::rc::Rc;
@@ -54,6 +54,8 @@ struct EvalDataset<'a, D: QueryableDataset<'a>> {
     dataset: Rc<D>,
     specification: EncodedDatasetSpec<D::InternalTerm>,
     cancellation_token: CancellationToken,
+    /// Error raised inside of an expression by EXISTS, because expressions can't return errors
+    expression_error: Rc<RefCell<Option<QueryEvaluationError>>>,
     _lifetime: PhantomData<&'a ()>,
 }
 
@@ -99,6 +101,7 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
             dataset: Rc::new(dataset),
             specification,
             cancellation_token,
+            expression_error: Rc::default(),
             _lifetime: PhantomData,
         })
     }
@@ -308,6 +311,7 @@ impl<'a, D: QueryableDataset<'a>> Clone for EvalDataset<'a, D> {
             dataset: Rc::clone(&self.dataset),
             specification: self.specification.clone(),
             cancellation_token: self.cancellation_token.clone(),
+            expression_error: Rc::clone(&self.expression_error),
             _lifetime: self._lifetime,
         }
     }
@@ -484,7 +488,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         (
             Ok(decode_bindings(
                 self.dataset.clone(),
-                eval(from),
+                self.with_expression_errors(eval(from)),
                 Arc::from(variables),
             )),
             stats,
@@ -509,13 +513,15 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         // We apply the same table as the or operation:
         // we return true if we get any valid tuple, an error if we get an error and false otherwise
         let mut error = None;
-        for solution in eval(from) {
-            if let Err(e) = solution {
-                // We keep the first error
-                error.get_or_insert(e);
-            } else {
+        for solution in self.with_expression_errors(eval(from)) {
+            match solution {
                 // We have found a valid tuple
-                return (Ok(true), stats);
+                Ok(_) => return (Ok(true), stats),
+                Err(e) if e.can_be_silent() => {
+                    // We keep the first error
+                    error.get_or_insert(e);
+                }
+                Err(e) => return (Err(e), stats),
             }
         }
         (
@@ -572,7 +578,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         (
             Ok(QueryTripleIter::new(ConstructIterator {
                 eval: self.clone(),
-                iter: eval(from),
+                iter: self.with_expression_errors(eval(from)),
                 template,
                 buffered_results: Vec::default(),
                 already_emitted_results: FxHashSet::default(),
@@ -603,13 +609,27 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         (
             Ok(QueryTripleIter::new(DescribeIterator {
                 eval: self.clone(),
-                tuples_to_describe: eval(from),
+                tuples_to_describe: self.with_expression_errors(eval(from)),
                 nodes_described: FxHashSet::default(),
                 nodes_to_describe: Vec::default(),
                 quads: Box::new(empty()),
             })),
             stats,
         )
+    }
+
+    /// Returns the errors raised inside of the expressions
+    fn with_expression_errors(
+        &self,
+        mut iter: InternalTuplesIterator<'a, D::InternalTerm>,
+    ) -> InternalTuplesIterator<'a, D::InternalTerm> {
+        let expression_error = Rc::clone(&self.dataset.expression_error);
+        Box::new(from_fn(move || {
+            let next = iter.next();
+            expression_error
+                .take()
+                .map_or(next, |error| Some(Err(error)))
+        }))
     }
 
     pub fn graph_pattern_evaluator(
@@ -1288,11 +1308,20 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     encoded_variables,
                     stat_children,
                 )?;
+                let expression_error = Rc::clone(&self.dataset.expression_error);
                 Rc::new(move |from| {
                     let expression = Rc::clone(&expression);
-                    Box::new(child(from).filter(move |tuple| match tuple {
-                        Ok(tuple) => expression(tuple).unwrap_or(false),
-                        Err(_) => true,
+                    let expression_error = Rc::clone(&expression_error);
+                    Box::new(child(from).filter_map(move |tuple| {
+                        let tuple = match tuple {
+                            Ok(tuple) => tuple,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        let is_kept = expression(&tuple).unwrap_or(false);
+                        if let Some(error) = expression_error.take() {
+                            return Some(Err(error));
+                        }
+                        is_kept.then_some(Ok(tuple))
                     }))
                 })
             }
@@ -1444,7 +1473,17 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 #[expect(clippy::shadow_same)]
                 let start = *start;
                 if start > 0 {
-                    child = Rc::new(move |from| Box::new(child(from).skip(start)));
+                    child = Rc::new(move |from| {
+                        // We don't use Iterator::skip because it would skip the errors too
+                        let mut to_skip = start;
+                        Box::new(child(from).filter(move |tuple| {
+                            if to_skip == 0 || tuple.is_err() {
+                                return true;
+                            }
+                            to_skip -= 1;
+                            false
+                        }))
+                    });
                 }
                 if let Some(length) = *length {
                     child = Rc::new(move |from| Box::new(child(from).take(length)));
@@ -1986,7 +2025,18 @@ impl<'a, D: QueryableDataset<'a>> ExpressionEvaluatorContext<'a>
             .graph_pattern_evaluator(plan, self.encoded_variables);
         self.stat_children.push(stats);
         let eval = eval?;
-        Ok(move |tuple: &InternalTuple<D::InternalTerm>| eval(tuple.clone()).next().is_some())
+        let expression_error = Rc::clone(&self.evaluator.dataset.expression_error);
+        Ok(move |tuple: &InternalTuple<D::InternalTerm>| {
+            match eval(tuple.clone()).next() {
+                Some(Ok(_)) => true,
+                Some(Err(error)) => {
+                    // The result does not matter, the error is going to be returned instead
+                    expression_error.borrow_mut().get_or_insert(error);
+                    false
+                }
+                None => false,
+            }
+        })
     }
 
     fn internalize_named_node(
