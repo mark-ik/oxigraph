@@ -1,5 +1,6 @@
 //! [SPARQL 1.1 Query Algebra](https://www.w3.org/TR/sparql11-query/#sparqlQuery) representation.
 
+use crate::optimizer::does_contain_exists;
 use oxrdf::vocab::xsd;
 use rand::random;
 use spargebra::algebra::{
@@ -90,7 +91,7 @@ impl Expression {
                     Self::And(vec![result])
                 }
             }
-            _ => Self::Or(order_vec(all)),
+            _ => Self::Or(order_operands(all)),
         }
     }
 
@@ -119,7 +120,7 @@ impl Expression {
                     Self::And(vec![result])
                 }
             }
-            _ => Self::And(order_vec(all)),
+            _ => Self::And(order_operands(all)),
         }
     }
 
@@ -1611,6 +1612,12 @@ fn new_var() -> Variable {
 
 fn order_pair<T: Hash>(a: T, b: T) -> (T, T) {
     if hash(&a) <= hash(&b) { (a, b) } else { (b, a) }
+}
+
+/// They are evaluated in this order and `EXISTS` is a lot slower than the other expressions
+fn order_operands(mut operands: Vec<Expression>) -> Vec<Expression> {
+    operands.sort_unstable_by_key(|e| (does_contain_exists(e), hash(e)));
+    operands
 }
 
 fn order_vec<T: Hash>(mut vec: Vec<T>) -> Vec<T> {
