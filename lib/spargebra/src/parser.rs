@@ -1,6 +1,7 @@
 #![allow(clippy::ignored_unit_patterns)]
 
 use crate::algebra::*;
+use crate::depth::{expression_depth, graph_pattern_depth};
 use crate::query::*;
 use crate::term::*;
 use crate::update::*;
@@ -20,6 +21,9 @@ use std::ops::RangeInclusive;
 use std::str::Chars;
 use std::str::FromStr;
 
+const DEFAULT_MAX_NESTING: usize = 128;
+const DEFAULT_MAX_DEPTH: usize = 256;
+
 /// A SPARQL parser
 ///
 /// ```
@@ -31,11 +35,26 @@ use std::str::FromStr;
 /// # Ok::<_, spargebra::SparqlSyntaxError>(())
 /// ```
 #[must_use]
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SparqlParser {
     base_iri: Option<Iri<String>>,
     prefixes: HashMap<String, String>,
     custom_aggregate_functions: HashSet<NamedNode>,
+    max_nesting: usize,
+    max_depth: usize,
+}
+
+impl Default for SparqlParser {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            base_iri: None,
+            prefixes: HashMap::new(),
+            custom_aggregate_functions: HashSet::new(),
+            max_nesting: DEFAULT_MAX_NESTING,
+            max_depth: DEFAULT_MAX_DEPTH,
+        }
+    }
 }
 
 impl SparqlParser {
@@ -105,6 +124,48 @@ impl SparqlParser {
         self
     }
 
+    /// Sets the maximal number of groups, brackets, function calls, triple terms and `!` around an other one.
+    ///
+    /// The parser recurses on them and fails past this limit to avoid a stack overflow.
+    /// The default, 128, fits in 1 MiB of stack in release mode.
+    ///
+    /// ```
+    /// use spargebra::SparqlParser;
+    ///
+    /// let query = "SELECT * WHERE { { { ?s ?p ?o } } }";
+    /// SparqlParser::new().parse_query(query)?;
+    /// assert!(SparqlParser::new().with_max_nesting(1).parse_query(query).is_err());
+    /// # Ok::<_, spargebra::SparqlSyntaxError>(())
+    /// ```
+    #[inline]
+    pub fn with_max_nesting(mut self, max_nesting: usize) -> Self {
+        self.max_nesting = max_nesting;
+        self
+    }
+
+    /// Sets the maximal number of graph patterns and expressions nested in each other in the algebra.
+    ///
+    /// The patterns that follow each other in a group are nested in the algebra: each triple pattern,
+    /// `OPTIONAL`, `MINUS` or `BIND` counts for one.
+    /// The operands of `UNION`, `||`, `&&` and `|` are not, any number of them is allowed.
+    ///
+    /// The evaluators usually recurse on the algebra, the parser fails past this limit to avoid a stack overflow.
+    /// The default, 256, allows `spareval` to run in 1 MiB of stack in release mode.
+    ///
+    /// ```
+    /// use spargebra::SparqlParser;
+    ///
+    /// let query = "SELECT * WHERE { ?s ?p1 ?o1 ; ?p2 ?o2 ; ?p3 ?o3 }";
+    /// SparqlParser::new().parse_query(query)?;
+    /// assert!(SparqlParser::new().with_max_depth(2).parse_query(query).is_err());
+    /// # Ok::<_, spargebra::SparqlSyntaxError>(())
+    /// ```
+    #[inline]
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
     /// Parse the given query string using the already set options.
     ///
     /// ```
@@ -120,14 +181,10 @@ impl SparqlParser {
         expect(clippy::needless_borrow)
     )]
     pub fn parse_query(self, query: &str) -> Result<Query, SparqlSyntaxError> {
-        let mut state = ParserState::new(
-            self.base_iri,
-            self.prefixes,
-            self.custom_aggregate_functions,
-        );
+        let mut state = ParserState::new(self);
         #[cfg(feature = "standard-unicode-escaping")]
         let query = unescape_unicode_codepoints(query);
-        Ok(parser::QueryUnit(&query, &mut state).map_err(SparqlSyntaxErrorKind::Syntax)?)
+        Ok(parser::QueryUnit(&query, &mut state).map_err(|e| state.syntax_error(e))?)
     }
 
     /// Parse the given update string using the already set options.
@@ -145,15 +202,11 @@ impl SparqlParser {
         expect(clippy::needless_borrow)
     )]
     pub fn parse_update(self, update: &str) -> Result<Update, SparqlSyntaxError> {
-        let mut state = ParserState::new(
-            self.base_iri,
-            self.prefixes,
-            self.custom_aggregate_functions,
-        );
+        let mut state = ParserState::new(self);
         #[cfg(feature = "standard-unicode-escaping")]
         let update = unescape_unicode_codepoints(update);
         let operations =
-            parser::UpdateInit(&update, &mut state).map_err(SparqlSyntaxErrorKind::Syntax)?;
+            parser::UpdateInit(&update, &mut state).map_err(|e| state.syntax_error(e))?;
         check_if_insert_data_are_sharing_blank_nodes(&operations)?;
         Ok(Update {
             operations,
@@ -182,6 +235,14 @@ enum SparqlSyntaxErrorKind {
     InvalidBaseIri(#[from] IriParseError),
     #[error(transparent)]
     Syntax(#[from] peg::error::ParseError<LineCol>),
+    #[error(
+        "More than {0} groups, brackets, function calls or triple terms are nested in each other. The parser fails here to avoid a stack overflow."
+    )]
+    TooNested(usize),
+    #[error(
+        "More than {0} triple patterns, OPTIONAL, MINUS, BIND or operators follow each other or are nested in each other. The parser fails here to avoid a stack overflow."
+    )]
+    TooDeep(usize),
     #[error("The blank node {0} cannot be shared by multiple blocks")]
     SharedBlankNode(BlankNode),
 }
@@ -572,15 +633,37 @@ fn new_join(l: GraphPattern, r: GraphPattern) -> GraphPattern {
     }
 }
 
+/// The largest number of operands for which `a && b && c` is read like `(a && b) && c`
+const MAX_LEFT_ASSOCIATIVE_OPERANDS: usize = 32;
+
+/// Combines the elements with an associative operation.
+///
+/// It is left-associative if there are only a few elements, so that the usual operations keep their form.
+/// If there are more elements it builds a balanced tree to get a low depth.
 fn not_empty_fold<T>(
     iter: impl Iterator<Item = T>,
     combine: impl Fn(T, T) -> T,
 ) -> Result<T, &'static str> {
-    iter.fold(None, |a, b| match a {
-        Some(av) => Some(combine(av, b)),
-        None => Some(b),
-    })
-    .ok_or("The iterator should not be empty")
+    let mut elements = iter.collect::<Vec<_>>();
+    if elements.len() <= MAX_LEFT_ASSOCIATIVE_OPERANDS {
+        return elements
+            .into_iter()
+            .reduce(combine)
+            .ok_or("The iterator should not be empty");
+    }
+    while elements.len() > 1 {
+        let mut pairs = Vec::with_capacity(elements.len().div_ceil(2));
+        let mut iter = elements.into_iter();
+        while let Some(a) = iter.next() {
+            pairs.push(if let Some(b) = iter.next() {
+                combine(a, b)
+            } else {
+                a
+            });
+        }
+        elements = pairs;
+    }
+    elements.pop().ok_or("The iterator should not be empty")
 }
 
 #[derive(Default)]
@@ -621,6 +704,18 @@ fn build_select(
     values: Option<GraphPattern>,
     state: &mut ParserState,
 ) -> Result<GraphPattern, &'static str> {
+    state.check_depth(
+        group.as_ref().map_or(0, |(_, binds)| binds.len())
+            + if let SelectionVariables::Explicit(members) = &select.variables {
+                members
+                    .iter()
+                    .filter(|member| matches!(member, SelectionMember::Expression(..)))
+                    .count()
+            } else {
+                0
+            },
+    )?;
+
     let mut p = r#where;
     let mut with_aggregate = false;
 
@@ -752,6 +847,7 @@ fn build_select(
             length,
         }
     }
+    state.check_depth(graph_pattern_depth(&m))?;
     Ok(m)
 }
 
@@ -980,22 +1076,55 @@ pub struct ParserState {
     currently_used_bnodes: HashSet<BlankNode>,
     /// One element per nested clause, `None` where aggregates are not allowed
     aggregates: Vec<Option<Vec<(Variable, AggregateExpression)>>>,
+    /// Number of nested elements currently being parsed
+    nesting: usize,
+    max_nesting: usize,
+    max_depth: usize,
+    limit_error: Option<SparqlSyntaxErrorKind>,
 }
 
 impl ParserState {
-    pub(crate) fn new(
-        base_iri: Option<Iri<String>>,
-        prefixes: HashMap<String, String>,
-        custom_aggregate_functions: HashSet<NamedNode>,
-    ) -> Self {
+    fn new(parser: SparqlParser) -> Self {
         Self {
-            base_iri,
-            prefixes,
-            custom_aggregate_functions,
+            base_iri: parser.base_iri,
+            prefixes: parser.prefixes,
+            custom_aggregate_functions: parser.custom_aggregate_functions,
             used_bnodes: HashSet::new(),
             currently_used_bnodes: HashSet::new(),
             aggregates: Vec::new(),
+            nesting: 0,
+            max_nesting: parser.max_nesting,
+            max_depth: parser.max_depth,
+            limit_error: None,
         }
+    }
+
+    fn syntax_error(&mut self, error: peg::error::ParseError<LineCol>) -> SparqlSyntaxErrorKind {
+        self.limit_error
+            .take()
+            .unwrap_or(SparqlSyntaxErrorKind::Syntax(error))
+    }
+
+    fn start_nested(&mut self) -> Result<(), &'static str> {
+        if self.nesting > self.max_nesting && self.limit_error.is_none() {
+            self.limit_error = Some(SparqlSyntaxErrorKind::TooNested(self.max_nesting));
+        }
+        self.nesting += 1;
+        if self.limit_error.is_some() {
+            // We fail here even if this element is under the limit.
+            // If not, the parser would try the other alternatives of each level with an exponential complexity.
+            return Err("less nested elements");
+        }
+        Ok(())
+    }
+
+    fn check_depth(&mut self, depth: usize) -> Result<(), &'static str> {
+        if depth > self.max_depth {
+            self.limit_error
+                .get_or_insert(SparqlSyntaxErrorKind::TooDeep(self.max_depth));
+            return Err("a shorter operation");
+        }
+        Ok(())
     }
 
     fn parse_iri(&self, iri: String) -> Result<Iri<String>, IriParseError> {
@@ -1231,6 +1360,18 @@ parser! {
     //See https://www.w3.org/TR/turtle/#sec-grammar
     grammar parser(state: &mut ParserState) for str {
         pub rule QueryUnit() -> Query = Query()
+
+        // Each cycle of rules goes through nested_start and nested_end to fail before a stack overflow.
+        // nested_abort always fails, it only restores the counter if the rule between them has failed.
+        // To count properly, nested_start should not be called before checking that the nested element exists.
+        rule nested_start() = {? state.start_nested() }
+        rule nested_end() = { state.nesting -= 1; }
+        rule nested_abort() = quiet!{ {? state.nesting -= 1; Err("") } }
+        rule NestedPath() -> PropertyPathExpression = nested_start() v:Path() nested_end() { v } / nested_abort() v:Path() { v }
+        rule NestedPropertyListPath() -> FocusedTripleOrPathPattern<Vec<(VariableOrPropertyPath,Vec<ReifiedTerm>)>> = nested_start() v:PropertyListPathNotEmpty() nested_end() { v } / nested_abort() v:PropertyListPathNotEmpty() { v }
+        rule NestedPropertyList() -> FocusedTriplePattern<Vec<(NamedNodePattern,Vec<ReifiedTerm>)>> = nested_start() v:PropertyListNotEmpty() nested_end() { v } / nested_abort() v:PropertyListNotEmpty() { v }
+        rule NestedExpression() -> Expression = nested_start() v:ConditionalOrExpression() nested_end() { v } / nested_abort() v:ConditionalOrExpression() { v }
+        rule NestedUnaryExpression() -> Expression = nested_start() v:UnaryExpression() nested_end() { v } / nested_abort() v:UnaryExpression() { v }
 
         rule Query() -> Query = _ Prologue() _ q:(SelectQuery() / ConstructQuery() / DescribeQuery() / AskQuery()) _ {
             q
@@ -1505,6 +1646,7 @@ parser! {
         }
 
         rule DeleteWhere() -> Vec<GraphUpdateOperation> = i("DELETE") _ i("WHERE") _ d:QuadPattern() {?
+            state.check_depth(d.len())?;
             let pattern = d.iter().map(|q| {
                 let bgp = GraphPattern::Bgp { patterns: vec![TriplePattern::new(q.subject.clone(), q.predicate.clone(), q.object.clone())] };
                 match &q.graph_name {
@@ -1651,7 +1793,8 @@ parser! {
         }
         // Keep this group's filters separate until OPTIONAL has extracted its condition.
         // A filter in a nested group must remain inside that nested group.
-        rule GroupGraphPatternWithFilters() -> (GraphPattern, Option<Expression>) =
+        rule GroupGraphPatternWithFilters() -> (GraphPattern, Option<Expression>) = &"{" nested_start() v:GroupGraphPatternWithFilters_content() nested_end() { v } / &"{" nested_abort() v:GroupGraphPatternWithFilters_content() { v }
+        rule GroupGraphPatternWithFilters_content() -> (GraphPattern, Option<Expression>) =
             "{" _ GroupGraphPattern_clear() p:GroupGraphPatternSub() GroupGraphPattern_clear() _ "}" { p } /
             "{" _ GroupGraphPattern_clear() p:SubSelect() GroupGraphPattern_clear() _ "}" { (p, None) }
         rule GroupGraphPattern_clear() = {
@@ -1661,7 +1804,8 @@ parser! {
         }
 
         rule GroupGraphPatternSub() -> (GraphPattern, Option<Expression>) = a:TriplesBlock()? _ b:GroupGraphPatternSub_item()* {?
-            let mut filter: Option<Expression> = None;
+            state.check_depth(b.iter().flatten().filter(|p| !matches!(p, PartialGraphPattern::Filter(_))).count())?;
+            let mut filters = Vec::new();
             let mut g = a.map_or_else(GraphPattern::default, build_bgp);
             for e in b.into_iter().flatten() {
                 match e {
@@ -1698,15 +1842,17 @@ parser! {
                         }
                         g = GraphPattern::Extend { inner: Box::new(g), variable, expression }
                     }
-                    PartialGraphPattern::Filter(expr) => filter = Some(if let Some(f) = filter {
-                        Expression::And(Box::new(f), Box::new(expr))
-                    } else {
-                        expr
-                    }),
+                    PartialGraphPattern::Filter(expr) => filters.push(expr),
                     PartialGraphPattern::Other(e) => g = new_join(g, e),
                 }
             }
+            state.check_depth(graph_pattern_depth(&g))?;
 
+            let filter = if filters.is_empty() {
+                None
+            } else {
+                Some(not_empty_fold(filters.into_iter(), |a, b| Expression::And(Box::new(a), Box::new(b)))?)
+            };
             Ok((g, filter))
         }
         rule GroupGraphPatternSub_item() -> Vec<PartialGraphPattern> = a:GraphPatternNotTriples() _ ("." _)? b:TriplesBlock()? _ {
@@ -1717,8 +1863,9 @@ parser! {
             result
         }
 
-        rule TriplesBlock() -> Vec<TripleOrPathPattern> = hs:TriplesBlock_inner() ++ (".") ("." _)? {
-            hs.into_iter().flatten().collect()
+        rule TriplesBlock() -> Vec<TripleOrPathPattern> = hs:TriplesBlock_inner() ++ (".") ("." _)? {?
+            state.check_depth(hs.iter().map(Vec::len).sum())?;
+            Ok(hs.into_iter().flatten().collect())
         }
         rule TriplesBlock_inner() -> Vec<TripleOrPathPattern> = _ h:TriplesSameSubjectPath() _ { h }
 
@@ -2034,7 +2181,7 @@ parser! {
             v:iri() { v.into() } /
             "a" { rdf::TYPE.into_owned().into() } /
             "!" _ p:PathNegatedPropertySet() { p } /
-            "(" _ p:Path() _ ")" { p }
+            "(" _ p:NestedPath() _ ")" { p }
 
         rule PathNegatedPropertySet() -> PropertyPathExpression =
             "(" _ p:PathNegatedPropertySet_item() **<1,> ("|" _) ")" {
@@ -2071,7 +2218,8 @@ parser! {
             v:iri() { Either::Left(v) } /
             "a" { Either::Left(rdf::TYPE.into()) }
 
-        rule TriplesNode() -> FocusedTriplePattern<TermPattern> = Collection() / BlankNodePropertyList()
+        rule TriplesNode() -> FocusedTriplePattern<TermPattern> = &['(' | '['] nested_start() v:TriplesNode_content() nested_end() { v } / &['(' | '['] nested_abort() v:TriplesNode_content() { v }
+        rule TriplesNode_content() -> FocusedTriplePattern<TermPattern> = Collection() / BlankNodePropertyList()
 
         rule BlankNodePropertyList() -> FocusedTriplePattern<TermPattern> = "[" _ po:PropertyListNotEmpty() _ "]" {?
             let mut patterns = po.patterns;
@@ -2087,7 +2235,8 @@ parser! {
             })
         }
 
-        rule TriplesNodePath() -> FocusedTripleOrPathPattern<TermPattern> = CollectionPath() / BlankNodePropertyListPath()
+        rule TriplesNodePath() -> FocusedTripleOrPathPattern<TermPattern> = &['(' | '['] nested_start() v:TriplesNodePath_content() nested_end() { v } / &['(' | '['] nested_abort() v:TriplesNodePath_content() { v }
+        rule TriplesNodePath_content() -> FocusedTripleOrPathPattern<TermPattern> = CollectionPath() / BlankNodePropertyListPath()
 
         rule BlankNodePropertyListPath() -> FocusedTripleOrPathPattern<TermPattern> = "[" _ po:PropertyListPathNotEmpty() _ "]" {?
             let mut patterns = po.patterns;
@@ -2182,7 +2331,7 @@ parser! {
                 Ok(output)
             }
 
-        rule AnnotationBlockPath() -> FocusedTripleOrPathPattern<Vec<(VariableOrPropertyPath,Vec<ReifiedTerm>)>> = "{|" _ a:PropertyListPathNotEmpty() _ "|}" { a }
+        rule AnnotationBlockPath() -> FocusedTripleOrPathPattern<Vec<(VariableOrPropertyPath,Vec<ReifiedTerm>)>> = "{|" _ a:NestedPropertyListPath() _ "|}" { a }
 
         rule Annotation() -> FocusedTriplePattern<Vec<TermPattern>> = a:Annotation_e()* {
             let mut output: FocusedTriplePattern<Vec<TermPattern>> = FocusedTriplePattern::new(Vec::new());
@@ -2216,7 +2365,7 @@ parser! {
                 Ok(output)
             }
 
-        rule AnnotationBlock() -> FocusedTriplePattern<Vec<(NamedNodePattern,Vec<ReifiedTerm>)>> = "{|" _ a:PropertyListNotEmpty() _ "|}" { a }
+        rule AnnotationBlock() -> FocusedTriplePattern<Vec<(NamedNodePattern,Vec<ReifiedTerm>)>> = "{|" _ a:NestedPropertyList() _ "|}" { a }
 
         rule GraphNode() -> FocusedTriplePattern<TermPattern> =
             ReifiedTriple() /
@@ -2228,7 +2377,8 @@ parser! {
             t:VarOrTerm() { FocusedTripleOrPathPattern::new(t) } /
             TriplesNodePath()
 
-        rule ReifiedTriple() -> FocusedTriplePattern<TermPattern> = "<<" _ s:ReifiedTripleSubject() _ p:Verb() _ o:ReifiedTripleObject() _ r:Reifier()? _ ">>" {?
+        rule ReifiedTriple() -> FocusedTriplePattern<TermPattern> = &"<<" nested_start() v:ReifiedTriple_content() nested_end() { v } / &"<<" nested_abort() v:ReifiedTriple_content() { v }
+        rule ReifiedTriple_content() -> FocusedTriplePattern<TermPattern> = "<<" _ s:ReifiedTripleSubject() _ p:Verb() _ o:ReifiedTripleObject() _ r:Reifier()? _ ">>" {?
             #[cfg(feature = "sparql-12")]
             {
                 let r = r.unwrap_or_else(|| BlankNode::default().into());
@@ -2267,7 +2417,8 @@ parser! {
             l:BooleanLiteral() { FocusedTriplePattern::new(l) } /
             b:BlankNode() { FocusedTriplePattern::new(b) }
 
-        rule TripleTerm() -> TriplePattern = "<<(" _ s:TripleTermSubject() _ p:Verb() _ o:TripleTermObject() _ ")>>" {
+        rule TripleTerm() -> TriplePattern = &"<<(" nested_start() v:TripleTerm_content() nested_end() { v } / &"<<(" nested_abort() v:TripleTerm_content() { v }
+        rule TripleTerm_content() -> TriplePattern = "<<(" _ s:TripleTermSubject() _ p:Verb() _ o:TripleTermObject() _ ")>>" {
             TriplePattern {
                 subject: s,
                 predicate: p,
@@ -2289,7 +2440,8 @@ parser! {
             l:BooleanLiteral() { l.into() } /
             b:BlankNode() { b.into() }
 
-        rule TripleTermData() -> GroundTriple = "<<(" _ s:TripleTermDataSubject() _ p:TripleTermData_p() _ o:TripleTermDataObject() _ ")>>" {?
+        rule TripleTermData() -> GroundTriple = &"<<(" nested_start() v:TripleTermData_content() nested_end() { v } / &"<<(" nested_abort() v:TripleTermData_content() { v }
+        rule TripleTermData_content() -> GroundTriple = "<<(" _ s:TripleTermDataSubject() _ p:TripleTermData_p() _ o:TripleTermDataObject() _ ")>>" {?
             Ok(GroundTriple {
                 subject: if let GroundTerm::NamedNode(s) = s { s } else { return Err("Literals or triple terms are not allowed in subject position of nested patterns") },
                 predicate: p,
@@ -2316,7 +2468,10 @@ parser! {
 
         rule Var() -> Variable = name:(VAR1() / VAR2()) { Variable::new_unchecked(name) }
 
-        rule Expression() -> Expression = e:ConditionalOrExpression() {e}
+        rule Expression() -> Expression = e:NestedExpression() {?
+            state.check_depth(expression_depth(&e))?;
+            Ok(e)
+        }
 
         rule ConditionalOrExpression() -> Expression = e:ConditionalOrExpression_item() **<1,> ("||" _) {?
             not_empty_fold(e.into_iter(), |a, b| Expression::Or(Box::new(a), Box::new(b)))
@@ -2349,38 +2504,50 @@ parser! {
 
         rule NumericExpression() -> Expression = AdditiveExpression()
 
-        rule AdditiveExpression() -> Expression = a:MultiplicativeExpression() _ o:AdditiveExpression_inner()* {
-            o.into_iter().fold(a, |a, (operator, b)| match operator {
+        rule AdditiveExpression() -> Expression = a:MultiplicativeExpression() _ o:AdditiveExpression_inner()* {?
+            state.check_depth(o.len())?;
+            Ok(o.into_iter().fold(a, |a, (operator, b)| match operator {
                 "+" => Expression::Add(Box::new(a), Box::new(b)),
                 "-" => Expression::Subtract(Box::new(a), Box::new(b)),
                 _ => unreachable!(),
-            })
+            }))
         }
         rule AdditiveExpression_inner() -> (&'input str, Expression) = s: $("+" / "-") _ e:MultiplicativeExpression() _ {
             (s, e)
         }
 
-        rule MultiplicativeExpression() -> Expression = a:UnaryExpression() _ o:MultiplicativeExpression_inner()* {
-            o.into_iter().fold(a, |a, (operator, b)| match operator {
+        rule MultiplicativeExpression() -> Expression = a:UnaryExpression() _ o:MultiplicativeExpression_inner()* {?
+            state.check_depth(o.len())?;
+            Ok(o.into_iter().fold(a, |a, (operator, b)| match operator {
                 "*" => Expression::Multiply(Box::new(a), Box::new(b)),
                 "/" => Expression::Divide(Box::new(a), Box::new(b)),
                 _ => unreachable!(),
-            })
+            }))
         }
         rule MultiplicativeExpression_inner() -> (&'input str, Expression) = s: $("*" / "/") _ e:UnaryExpression() _ {
             (s, e)
         }
 
-        rule UnaryExpression() -> Expression = s: "!" _ e:UnaryExpression() {?
-            #[cfg(feature = "sparql-12")]{Ok(Expression::Not(Box::new(e)))}
-            #[cfg(not(feature = "sparql-12"))]{Err("Double negation (!!) is only available in SPARQL 1.2")}
-        } / s: $("!" / "+" / "-")? _ e:PrimaryExpression() { match s {
-            Some("!") => Expression::Not(Box::new(e)),
+        // Only one alternative may accept "!", if not the parsing time is exponential in the number of nested ones
+        rule UnaryExpression() -> Expression = "!" _ e:NegatedExpression() {
+            Expression::Not(Box::new(e))
+        } / s: $("+" / "-")? _ e:PrimaryExpression() { match s {
             Some("+") => Expression::UnaryPlus(Box::new(e)),
             Some("-") => Expression::UnaryMinus(Box::new(e)),
             Some(_) => unreachable!(),
             None => e,
         } }
+
+        rule NegatedExpression() -> Expression =
+            is_sparql_12() e:NestedUnaryExpression() { e } /
+            !is_sparql_12() e:PrimaryExpression() { e }
+        rule is_sparql_12() = {?
+            if cfg!(feature = "sparql-12") {
+                Ok(())
+            } else {
+                Err("Double negation (!!) is only available in SPARQL 1.2")
+            }
+        }
 
         rule PrimaryExpression() -> Expression =
             BrackettedExpression() /
@@ -2392,7 +2559,8 @@ parser! {
             l:BooleanLiteral() { l.into() } /
             BuiltInCall()
 
-        rule ExprTripleTerm() -> Expression = "<<(" _ s:ExprTripleTermSubject() _ p:Verb() _ o:ExprTripleTermObject() _ ")>>" {?
+        rule ExprTripleTerm() -> Expression = &"<<(" nested_start() v:ExprTripleTerm_content() nested_end() { v } / &"<<(" nested_abort() v:ExprTripleTerm_content() { v }
+        rule ExprTripleTerm_content() -> Expression = "<<(" _ s:ExprTripleTermSubject() _ p:Verb() _ o:ExprTripleTermObject() _ ")>>" {?
             #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Triple, vec![s, p.into(), o]))}
             #[cfg(not(feature = "sparql-12"))]{Err("Triple terms are only available in SPARQL 1.2")}
         }
