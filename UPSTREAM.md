@@ -83,6 +83,7 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 5cd246b6 | none | CSV results: an IRI with a comma is quoted, and a triple term is written as SPARQL 1.2 says. |
 | 832346c2 | none | `CancellationToken::with_check`: a token that cancels itself, for a time limit. |
 | f1bcd97b | none | `QuerySolution::into_values`: the values of a row without a copy. |
+| a78e30bd | none | `SELECT *` keeps the order in which the query names its variables, as W3C's CSV tests want. |
 
 ## Re-expressed fixes
 
