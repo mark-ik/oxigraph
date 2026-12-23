@@ -196,7 +196,8 @@ impl fmt::Display for Float {
         } else if self.value.is_nan() {
             f.write_str("NaN")
         } else {
-            format_finite_float::<47>(self.value, f)
+            // "-0." and up to 45 decimals
+            format_finite_float::<48>(self.value, f)
         }
     }
 }
@@ -349,5 +350,6 @@ mod tests {
         assert_eq!(Float::from(f32::MAX).to_string(), "3.4028235E38");
         assert_eq!(Float::from(f32::EPSILON).to_string(), "1.1920929E-7");
         assert_eq!(Float::from(f32::from_bits(1)).to_string(), "1.0E-45");
+        assert_eq!(Float::from(-8.389324E-39_f32).to_string(), "-8.389324E-39");
     }
 }

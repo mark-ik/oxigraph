@@ -206,7 +206,8 @@ impl fmt::Display for Double {
         } else if self.value.is_nan() {
             f.write_str("NaN")
         } else {
-            format_finite_float::<326>(self.value, f)
+            // "-0." and up to 324 decimals
+            format_finite_float::<327>(self.value, f)
         }
     }
 }
@@ -477,5 +478,13 @@ mod tests {
             "2.220446049250313E-16"
         );
         assert_eq!(Double::from(f64::from_bits(1)).to_string(), "5.0E-324");
+        assert_eq!(
+            Double::from(-9.173796144062295E-309_f64).to_string(),
+            "-9.173796144062295E-309"
+        );
+        assert_eq!(
+            Double::from(-f64::MIN_POSITIVE).to_string(),
+            "-2.2250738585072014E-308"
+        );
     }
 }
