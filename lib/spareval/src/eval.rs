@@ -4311,13 +4311,31 @@ impl Timer {
 #[derive(Clone, Default)]
 pub struct CancellationToken {
     value: Arc<AtomicBool>,
+    check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl CancellationToken {
     #[inline]
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a token that cancels itself once `check` returns `true`, for example after a given time.
+    ///
+    /// The evaluator calls `check` for each quad that it reads, so it should be fast.
+    ///
+    /// ```
+    /// use spareval::CancellationToken;
+    /// use std::time::{Duration, Instant};
+    ///
+    /// let end = Instant::now() + Duration::from_secs(60);
+    /// let token = CancellationToken::with_check(move || Instant::now() >= end);
+    /// assert!(!token.is_cancelled());
+    /// ```
+    pub fn with_check(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
-            value: Arc::new(AtomicBool::new(false)),
+            check: Some(Arc::new(check)),
+            ..Self::default()
         }
     }
 
@@ -4328,7 +4346,14 @@ impl CancellationToken {
 
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.value.load(atomic::Ordering::Relaxed)
+        if self.value.load(atomic::Ordering::Relaxed) {
+            return true;
+        }
+        let cancelled = self.check.as_ref().is_some_and(|check| check());
+        if cancelled {
+            self.cancel();
+        }
+        cancelled
     }
 
     fn ensure_alive(&self) -> Result<(), QueryEvaluationError> {

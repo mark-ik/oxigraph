@@ -1124,6 +1124,7 @@ mod tests {
     use oxrdf::{Dataset, Literal, Quad, Term};
     use spargebra::SparqlParser;
     use sparopt::algebra::{Expression, GraphPattern};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FailingDataset {
         fail_reads: bool,
@@ -1304,6 +1305,35 @@ mod tests {
                 "{query}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn a_token_with_a_check_cancels_itself() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let token = CancellationToken::with_check(move || {
+            counter.fetch_add(1, Ordering::Relaxed) >= 100_000
+        });
+        let query = SparqlParser::new()
+            .parse_query(
+                "SELECT (COUNT(*) AS ?n) WHERE {
+                    VALUES ?a { 0 1 2 3 4 5 6 7 8 9 } VALUES ?b { 0 1 2 3 4 5 6 7 8 9 }
+                    VALUES ?c { 0 1 2 3 4 5 6 7 8 9 } VALUES ?d { 0 1 2 3 4 5 6 7 8 9 }
+                    VALUES ?e { 0 1 2 3 4 5 6 7 8 9 } VALUES ?f { 0 1 2 3 4 5 6 7 8 9 }
+                }",
+            )
+            .unwrap();
+        let evaluator = QueryEvaluator::new().with_cancellation_token(token.clone());
+        let dataset = Dataset::new();
+        let results = evaluator.prepare(&query).execute(&dataset).unwrap();
+        assert!(matches!(&results, QueryResults::Solutions(_)));
+        if let QueryResults::Solutions(solutions) = results {
+            let error = solutions.collect::<Result<Vec<_>, _>>().unwrap_err();
+            assert!(matches!(error, QueryEvaluationError::Cancelled));
+        }
+        let made = calls.load(Ordering::Relaxed);
+        assert!(token.is_cancelled());
+        assert_eq!(calls.load(Ordering::Relaxed), made);
     }
 
     #[test]
