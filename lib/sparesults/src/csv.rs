@@ -144,7 +144,7 @@ impl InnerCsvSolutionsSerializer {
 
 fn write_csv_term<'a>(output: &mut String, term: impl Into<TermRef<'a>>) {
     match term.into() {
-        TermRef::NamedNode(uri) => output.push_str(uri.as_str()),
+        TermRef::NamedNode(uri) => write_escaped_csv_string(output, uri.as_str()),
         TermRef::BlankNode(bnode) => {
             output.push_str("_:");
             output.push_str(bnode.as_str())
@@ -152,30 +152,58 @@ fn write_csv_term<'a>(output: &mut String, term: impl Into<TermRef<'a>>) {
         TermRef::Literal(literal) => write_escaped_csv_string(output, literal.value()),
         #[cfg(feature = "sparql-12")]
         TermRef::Triple(triple) => {
-            write_csv_term(output, &triple.subject);
-            output.push(' ');
-            write_csv_term(output, &triple.predicate);
-            output.push(' ');
-            write_csv_term(output, &triple.object)
+            let mut cell = String::new();
+            write_csv_triple_term(&mut cell, triple);
+            write_escaped_csv_string(output, &cell)
         }
     }
 }
 
+/// Writes the content of a cell. The literals in it are always quoted, and the caller quotes the cell as a whole.
+#[cfg(feature = "sparql-12")]
+fn write_csv_triple_term(output: &mut String, triple: &Triple) {
+    output.push_str("<<( ");
+    match &triple.subject {
+        NamedOrBlankNode::NamedNode(uri) => output.push_str(uri.as_str()),
+        NamedOrBlankNode::BlankNode(bnode) => {
+            output.push_str("_:");
+            output.push_str(bnode.as_str())
+        }
+    }
+    output.push(' ');
+    output.push_str(triple.predicate.as_str());
+    output.push(' ');
+    match &triple.object {
+        Term::NamedNode(uri) => output.push_str(uri.as_str()),
+        Term::BlankNode(bnode) => {
+            output.push_str("_:");
+            output.push_str(bnode.as_str())
+        }
+        Term::Literal(literal) => write_quoted_csv_string(output, literal.value()),
+        Term::Triple(triple) => write_csv_triple_term(output, triple),
+    }
+    output.push_str(" )>>");
+}
+
 fn write_escaped_csv_string(output: &mut String, s: &str) {
     if s.bytes().any(|c| matches!(c, b'"' | b',' | b'\n' | b'\r')) {
-        output.push('"');
-        for c in s.chars() {
-            if c == '"' {
-                output.push('"');
-                output.push('"');
-            } else {
-                output.push(c)
-            }
-        }
-        output.push('"');
+        write_quoted_csv_string(output, s)
     } else {
         output.push_str(s)
     }
+}
+
+fn write_quoted_csv_string(output: &mut String, s: &str) {
+    output.push('"');
+    for c in s.chars() {
+        if c == '"' {
+            output.push('"');
+            output.push('"');
+        } else {
+            output.push(c)
+        }
+    }
+    output.push('"');
 }
 
 pub struct WriterTsvSolutionsSerializer<W: Write> {
@@ -903,6 +931,50 @@ mod tests {
             expected.push_str(",String-with-dir\r\n")
         }
         assert_eq!(buffer, expected);
+    }
+
+    #[test]
+    fn test_csv_quotes_iris() {
+        let mut buffer = String::new();
+        write_csv_term(
+            &mut buffer,
+            NamedNodeRef::new_unchecked("http://example/a,b"),
+        );
+        assert_eq!(buffer, "\"http://example/a,b\"");
+    }
+
+    #[cfg(feature = "sparql-12")]
+    #[test]
+    fn test_csv_triple_terms() {
+        let triple = |object: Term| {
+            Term::from(Triple::new(
+                NamedNode::new_unchecked("http://example/carol"),
+                NamedNode::new_unchecked("http://example/says"),
+                object,
+            ))
+        };
+        let iri = triple(NamedNode::new_unchecked("http://example/bob").into());
+        // The last example of https://www.w3.org/TR/sparql12-results-csv-tsv/
+        let literal =
+            triple(Literal::new_simple_literal("Hello world, my name is \"Alice\".").into());
+        for (term, expected) in [
+            (
+                iri,
+                "<<( http://example/carol http://example/says http://example/bob )>>",
+            ),
+            (
+                literal.clone(),
+                "\"<<( http://example/carol http://example/says \"\"Hello world, my name is \"\"\"\"Alice\"\"\"\".\"\" )>>\"",
+            ),
+            (
+                triple(literal),
+                "\"<<( http://example/carol http://example/says <<( http://example/carol http://example/says \"\"Hello world, my name is \"\"\"\"Alice\"\"\"\".\"\" )>> )>>\"",
+            ),
+        ] {
+            let mut buffer = String::new();
+            write_csv_term(&mut buffer, &term);
+            assert_eq!(buffer, expected);
+        }
     }
 
     #[test]
