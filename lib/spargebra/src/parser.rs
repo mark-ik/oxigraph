@@ -791,6 +791,41 @@ fn are_variables_bound(expression: &Expression, variables: &HashSet<Variable>) -
     }
 }
 
+fn mentions_variable(expression: &Expression, variable: &Variable) -> bool {
+    match expression {
+        Expression::NamedNode(_) | Expression::Literal(_) | Expression::Exists(_) => false,
+        Expression::Variable(v) | Expression::Bound(v) => v == variable,
+        Expression::UnaryPlus(e) | Expression::UnaryMinus(e) | Expression::Not(e) => {
+            mentions_variable(e, variable)
+        }
+        Expression::Or(a, b)
+        | Expression::And(a, b)
+        | Expression::Equal(a, b)
+        | Expression::SameTerm(a, b)
+        | Expression::Greater(a, b)
+        | Expression::GreaterOrEqual(a, b)
+        | Expression::Less(a, b)
+        | Expression::LessOrEqual(a, b)
+        | Expression::Add(a, b)
+        | Expression::Subtract(a, b)
+        | Expression::Multiply(a, b)
+        | Expression::Divide(a, b) => {
+            mentions_variable(a, variable) || mentions_variable(b, variable)
+        }
+        Expression::In(a, b) => {
+            mentions_variable(a, variable) || b.iter().any(|b| mentions_variable(b, variable))
+        }
+        Expression::FunctionCall(_, parameters) | Expression::Coalesce(parameters) => {
+            parameters.iter().any(|p| mentions_variable(p, variable))
+        }
+        Expression::If(a, b, c) => {
+            mentions_variable(a, variable)
+                || mentions_variable(b, variable)
+                || mentions_variable(c, variable)
+        }
+    }
+}
+
 /// Called on every variable defined using "AS" or "VALUES"
 #[cfg(feature = "sep-0006")]
 fn add_defined_variables<'a>(pattern: &'a GraphPattern, set: &mut HashSet<&'a Variable>) {
@@ -973,6 +1008,11 @@ impl ParserState {
 
     fn new_aggregation(&mut self, agg: AggregateExpression) -> Result<Variable, &'static str> {
         let aggregates = self.aggregates.last_mut().ok_or("Unexpected aggregate")?;
+        if let AggregateExpression::FunctionCall { expr, .. } = &agg {
+            if aggregates.iter().any(|(v, _)| mentions_variable(expr, v)) {
+                return Err("An aggregate can not be used inside of an other aggregate");
+            }
+        }
         Ok(aggregates
             .iter()
             .find_map(|(v, a)| (a == &agg).then_some(v))

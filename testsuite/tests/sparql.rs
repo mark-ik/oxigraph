@@ -93,8 +93,6 @@ fn sparql12_w3c_testsuite() -> Result<()> {
     check_testsuite(
         "https://w3c.github.io/rdf-tests/sparql/sparql12/manifest.ttl",
         &[
-            // We do not prevent nested aggregate functions
-            "https://w3c.github.io/rdf-tests/sparql/sparql12/syntax/manifest#nested-aggregate-functions",
         ],
     )
 }
