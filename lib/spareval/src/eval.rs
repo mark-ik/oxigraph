@@ -3108,7 +3108,8 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
             )),
             PropertyPath::NegatedPropertySet(ps) => {
                 let ps = Rc::clone(ps);
-                Box::new(
+                // There is a single solution even if there are multiple matching predicates
+                Box::new(hash_deduplicate(
                     self.dataset
                         .internal_quads_for_pattern(Some(start), None, None, Some(graph_name))
                         .filter_map(move |t| match t {
@@ -3121,7 +3122,7 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                             }
                             Err(e) => Some(Err(e)),
                         }),
-                )
+                ))
             }
         }
     }
@@ -3174,7 +3175,8 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
             )),
             PropertyPath::NegatedPropertySet(ps) => {
                 let ps = Rc::clone(ps);
-                Box::new(
+                // There is a single solution even if there are multiple matching predicates
+                Box::new(hash_deduplicate(
                     self.dataset
                         .internal_quads_for_pattern(None, None, Some(end), Some(graph_name))
                         .filter_map(move |t| match t {
@@ -3187,7 +3189,7 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                             }
                             Err(e) => Some(Err(e)),
                         }),
-                )
+                ))
             }
         }
     }
@@ -3258,7 +3260,8 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
             )),
             PropertyPath::NegatedPropertySet(ps) => {
                 let ps = Rc::clone(ps);
-                Box::new(
+                // There is a single solution even if there are multiple matching predicates
+                Box::new(hash_deduplicate(
                     self.dataset
                         .internal_quads_for_pattern(None, None, None, Some(graph_name))
                         .filter_map(move |t| match t {
@@ -3271,7 +3274,7 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                             }
                             Err(e) => Some(Err(e)),
                         }),
-                )
+                ))
             }
         }
     }

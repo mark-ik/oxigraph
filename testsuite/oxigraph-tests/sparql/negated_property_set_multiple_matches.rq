@@ -1,0 +1,9 @@
+PREFIX : <http://example.com/>
+
+SELECT ?case (COUNT(*) AS ?count) WHERE {
+    { BIND("open" AS ?case) ?s !:p ?o }
+    UNION { BIND("from subject" AS ?case) :s !:p ?o }
+    UNION { BIND("from object" AS ?case) ?s !:p :o }
+    UNION { BIND("closed" AS ?case) :s !:p :o }
+    UNION { BIND("inverse" AS ?case) :o !^:p ?s }
+} GROUP BY ?case

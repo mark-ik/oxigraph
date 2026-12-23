@@ -1,0 +1,12 @@
+{
+  "head": { "vars": ["case", "count"] },
+  "results": {
+    "bindings": [
+      {"case": {"type": "literal", "value": "open"}, "count": {"type": "literal", "value": "1", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}},
+      {"case": {"type": "literal", "value": "from subject"}, "count": {"type": "literal", "value": "1", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}},
+      {"case": {"type": "literal", "value": "from object"}, "count": {"type": "literal", "value": "1", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}},
+      {"case": {"type": "literal", "value": "closed"}, "count": {"type": "literal", "value": "1", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}},
+      {"case": {"type": "literal", "value": "inverse"}, "count": {"type": "literal", "value": "1", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}
+    ]
+  }
+}

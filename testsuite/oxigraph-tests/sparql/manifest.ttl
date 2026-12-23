@@ -52,6 +52,7 @@
     :arithmetic_signed_literal
     :implicit_grouping_on_empty
     :boolean_comparison
+    :negated_property_set_multiple_matches
     ) .
 
 :eq_dirLangString rdf:type mf:QueryEvaluationTest ;
@@ -271,3 +272,8 @@
     mf:name "Casting a string ignores leading and trailing whitespace" ;
     mf:action [ qt:query <cast_string_whitespace.rq> ] ;
     mf:result <cast_string_whitespace.srx> .
+
+:negated_property_set_multiple_matches rdf:type mf:QueryEvaluationTest ;
+    mf:name "A negated property set returns a single solution even if multiple predicates match" ;
+    mf:action [ qt:query <negated_property_set_multiple_matches.rq> ; qt:data <negated_property_set_multiple_matches.ttl> ] ;
+    mf:result <negated_property_set_multiple_matches.srj> .
