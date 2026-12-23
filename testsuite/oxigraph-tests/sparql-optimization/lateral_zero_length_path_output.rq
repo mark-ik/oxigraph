@@ -1,4 +1,4 @@
-SELECT * WHERE {
+SELECT ?s ?g WHERE {
     GRAPH ?g {
         VALUES () { () }
     }

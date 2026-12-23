@@ -1052,8 +1052,8 @@ impl GraphPattern {
             Self::Extend {
                 inner, variable, ..
             } => {
-                callback(variable);
                 inner.lookup_in_scope_variables(callback);
+                callback(variable);
             }
             Self::Minus { left, .. } => left.lookup_in_scope_variables(callback),
             Self::Group {

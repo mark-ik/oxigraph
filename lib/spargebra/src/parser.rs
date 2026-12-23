@@ -804,14 +804,17 @@ fn build_select(
         SelectionVariables::Star if with_aggregate => {
             return Err("SELECT * is not authorized with GROUP BY");
         }
-        SelectionVariables::Star | SelectionVariables::AllInScope => {
+        all @ (SelectionVariables::Star | SelectionVariables::AllInScope) => {
             // TODO: is it really useful to do a projection?
             p.on_in_scope_variable(|v| {
                 if !pv.contains(v) {
                     pv.push(v.clone());
                 }
             });
-            pv.sort();
+            // The columns of SELECT * keep the order in which the query names them.
+            if matches!(all, SelectionVariables::AllInScope) {
+                pv.sort();
+            }
             true
         }
     };
