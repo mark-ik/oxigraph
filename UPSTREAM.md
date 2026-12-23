@@ -8,7 +8,7 @@ rules it (D155, D159): the 0.5 line with upstream's newer `oxiri`, `rand` and
 ## Base
 
 - Branch `mark-ik/0.5`, cut from upstream's 0.5 branch tip `8cdb53e6f`, one commit
-  past `v0.5.13` (a sparopt correctness fix).
+  past `v0.5.13` (a sparopt correctness fix). `v0.5.14` is merged since `d4d6e9c2`.
 - Crate versions and signatures stay on the 0.5 line; the re-exported `oxiri`
   types are 0.3 types.
 - Retires when the family moves to an upstream release that carries all of this
@@ -17,7 +17,7 @@ rules it (D155, D159): the 0.5 line with upstream's newer `oxiri`, `rand` and
 ## Carried commits
 
 Oldest first. Each is a `cherry-pick -x` of the upstream commit named, resolved
-by hand where it conflicted with the 0.5 line.
+by hand where it conflicted with the 0.5 line. "none" means that the change is ours.
 
 | Commit | Upstream | Purpose |
 |---|---|---|
@@ -35,6 +35,50 @@ by hand where it conflicted with the 0.5 line.
 | 66177af1 | 3a80a8b9 (in part) | The testsuite stops enabling `standard-unicode-escaping`; the 0.5 parser already treats escapes as SPARQL 1.2 says. spargebra keeps the feature, so its features stay those of 0.4.8. |
 | cd71d9d7 | c0f77340 (re-expressed) | A SELECT expression binds its variable for the following ones (1 line). |
 | e1526eb2 | none | md-5, sha1 and sha2 at 0.11 only; upstream's >=0.10,<0.12 ranges let a graph holding sha2 0.10 split spareval's digests across majors, which does not compile. |
+| d4d6e9c2 | v0.5.14 | Merge of the release. |
+| 207a758b | 0c076add | GROUP_CONCAT never returns a language tag. |
+| 643bda81 | fdc32b5a | `GRAPH ?g { P }`: ?g is not bound inside of P. |
+| 6b3c8d5f | 9744f1d4 | Zero-length paths from a term that is not in the graph. |
+| c3bad631 | 40474b3a | SPARQL XML results: `\r` and the other line separators survive a round trip. |
+| 99fa8846 | 2cd7e99c | JSON-LD: an invalid `@base` is ignored. |
+| 72f2dd11 | cb2e5b73 | The `VERSION` line in N-Triples and N-Quads. |
+| 87a7d6b2 | 1a297004 | JSON-LD: scoped contexts inside a container. |
+| ed118169 | none | JSON-LD: a limit on nesting, see below. |
+| 12ca5475 | none | The subject of a triple term expression is an IRI or a variable. |
+| fe51704c | none | An aggregate inside an aggregate is a syntax error. |
+| a13b4c67 | none | Aggregates in CONSTRUCT, DESCRIBE and ASK. |
+| 53df6563 | none | `BNODE(label)` gives one blank node per solution and label. |
+| b89b2151 | none | JSON-LD: the `rdfDirection` and `expandContext` options. |
+| 4e0ce088 | dc726714 | A limit of 128 nested triple terms in the parsers. |
+| 1b7ac300 | none | Function arguments are parsed once, see below. |
+| 7a9221d6 | none | SPARQL: limits on nesting and depth, see below. |
+| bb149216 | none | A negated property set returns each pair of nodes once. |
+| 12254c8b | none | sparopt: the join planner, see below. |
+| 10e28260 | 6744b62d | `<` and `<=` are errors on triple terms. |
+| 642ec8ba | b6af2598 | Computed floats and doubles are written in their canonical form (`1.0E0`). |
+| efe02884 | 1392252f | STR returns the text of a literal as it was written. |
+| 9db2fd11 | 6fdbd465 | The `xsd:string` cast follows XPath. |
+| e4f7f0cd | d12ec9cc | Very small floats and doubles are written without a failure. |
+| f2036e4e | b408687a | Overflow checks when a float or a double is cast to an integer. |
+| 6253abac | acbd9c4b | An integer outside the range of its derived type is ill-typed. |
+| fceaaad1 | 314ac363 | RDF/XML: namespace prefixes are unescaped. |
+| 5fef1c1c | b049f293 | RDF/XML: a predicate without a local part is refused by the serializer. |
+| 8c797957 | 6c0063da | RDF/XML: a limit on the size of expanded entities. |
+| e7fcdb7b | 86604435 | RDF/XML: an unclosed document is an error. |
+| 70d1702d | 2799f720 | SPARQL XML results: whitespace around a literal is kept. |
+| 64d0011c | 5e77d401 | SPARQL results: an incomplete boolean result is an error. |
+| eeef9581 | 6757cd8f | CONSTRUCT returns the errors met when it reads terms. |
+| 40f3114d | c136d16e | The evaluator stops working once there is an error. |
+| 95ba3cee | 680e8998 | MINUS returns the errors of its right side. |
+| 7a010825 | 5507799d | ORDER BY computes its keys once per solution. |
+| e7ba3e8f | 60487fc8 | No intermediate buffer in a cartesian product. |
+| a62d430c | 7ce152a1 | A triple that is in several merged graphs is returned once. |
+| 541bad3d | 506c6be4 | Loops that do not read the dataset check the cancellation token. |
+| ad14201c | 78734be8 | `COUNT(expr)` skips the solutions where `expr` is an error. |
+| fe07a1b6 | 49933fd7 | A template without variables is instantiated once. |
+| 035b0ae3 | none | The errors in EXISTS and OFFSET are returned, see below. |
+| 0501bebc | none | The testsuite handlers of the negative evaluation tests, removed by fdc32b5a. |
+| 00d517bd | e0f286b0 (its test only) | Zero-length paths are not used in a for loop join with a bound end. |
 
 ## Re-expressed fixes
 
@@ -49,9 +93,39 @@ Data Integrity Appendix B.2 vector. The type term definitions still come from
 the original context, as required by the JSON-LD 1.1 expansion algorithm.
 [Expansion algorithm, step 11.2](https://www.w3.org/TR/json-ld11-api/#expansion-algorithm)
 
+## Changes of our own
+
+They are here because upstream has not fixed them on the 0.5 line, or at all.
+Nothing of it was sent upstream.
+
+**Limits.** The readers and the evaluator call themselves for each level of an
+input, so a deep one overflowed the stack, which ends the process.
+
+- `JsonLdParser`: 128 levels, 64 term definitions that wait for each other.
+- `SparqlParser::with_max_nesting`: 128 groups, brackets, calls or triple terms.
+- `SparqlParser::with_max_depth`: 256 levels of the algebra. The elements that follow
+  each other in a group are nested in the algebra, so this also limits their number.
+- Up to 32 operands of `UNION`, `||`, `&&`, `|` or `FILTER` keep the left-associative
+  form, and more of them are a balanced tree. Mere hashes the text of its rules, so a
+  change of the form of short operations would change the identity of its rule packs.
+
+**Parsing time.** The arguments of SUBSTR, REGEX, REPLACE and GROUP_CONCAT were parsed
+again for each alternative of the grammar, so the time doubled at each nested level.
+
+**Planning.** `sparopt` can't be cancelled, and its time grew with the 4th power of the
+number of joined patterns: 255 patterns with the same subject took 33 s, and take 3 ms
+now. The plan could also change the answer, because a pattern in a for loop join sees
+the variables of the outer part. `testsuite/oxigraph-tests` has a test for each case
+that was found: MINUS, LIMIT, BIND, EXISTS and zero-length paths in a for loop, a FILTER
+with a MINUS in an EXISTS, `GRAPH ?g` pushed in a MINUS.
+
+**Errors.** An error raised in an EXISTS or skipped by an OFFSET was lost, so a
+cancelled query could end like a complete one.
+
 ## Moving the fork
 
-1. Take a new 0.5.x tip by rebasing `mark-ik/0.5`; drop what upstream now carries.
+1. Merge a new 0.5.x tag in `mark-ik/0.5`. It is not a rebase: the resolved locks
+   recorded by the consumers name commits of this branch, and a rebase would remove them.
 2. Run `cargo check --workspace --all-targets`, each library crate's tests with
    `--all-features`, and `cargo test -p oxigraph-testsuite`. A rocksdb build needs
    `LIBCLANG_PATH` pointing at a host clang.
