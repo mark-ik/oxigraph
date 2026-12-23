@@ -607,13 +607,29 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                 })
             }
             Function::BNode => match parameters.first() {
-                Some(id) => {
-                    let id = build_expression_evaluator(id, context)?;
+                Some(label) => {
+                    let label = build_expression_evaluator(label, context)?;
+                    // The solution is given by `scope_blank_node_labels`, else this expression is a scope of its own
+                    let solution = if let Some(solution) = parameters.get(1) {
+                        build_expression_evaluator(solution, context)?
+                    } else {
+                        let scope = BlankNode::default();
+                        Rc::new(move |_: &C::Tuple| Some(ExpressionTerm::BlankNode(scope.clone())))
+                    };
                     Rc::new(move |tuple| {
-                        let ExpressionTerm::StringLiteral(id) = id(tuple)? else {
+                        let ExpressionTerm::StringLiteral(label) = label(tuple)? else {
                             return None;
                         };
-                        Some(ExpressionTerm::BlankNode(BlankNode::new(id).ok()?))
+                        let ExpressionTerm::BlankNode(solution) = solution(tuple)? else {
+                            return None;
+                        };
+                        let digest = Sha256::new()
+                            .chain_update(solution.as_str())
+                            .chain_update([0])
+                            .chain_update(label)
+                            .finalize();
+                        let id = u128::from_be_bytes(digest[..16].try_into().ok()?);
+                        Some(ExpressionTerm::BlankNode(BlankNode::new_from_unique_id(id)))
                     })
                 }
                 None => Rc::new(|_| Some(ExpressionTerm::BlankNode(BlankNode::default()))),

@@ -4,6 +4,7 @@
 #![doc(html_favicon_url = "https://raw.githubusercontent.com/oxigraph/oxigraph/main/logo.svg")]
 #![doc(html_logo_url = "https://raw.githubusercontent.com/oxigraph/oxigraph/main/logo.svg")]
 
+mod bnode_scope;
 mod dataset;
 mod error;
 mod eval;
@@ -12,6 +13,7 @@ mod model;
 mod service;
 mod update;
 
+use crate::bnode_scope::scope_blank_node_labels;
 #[cfg(feature = "sparql-12")]
 pub use crate::dataset::ExpressionTriple;
 pub use crate::dataset::{ExpressionTerm, InternalQuad, QueryableDataset};
@@ -692,6 +694,7 @@ impl PreparedQuery<'_> {
                 pattern, base_iri, ..
             } => {
                 let mut pattern = GraphPattern::from(pattern);
+                scope_blank_node_labels(&mut pattern);
                 if !self.evaluator.without_optimizations {
                     pattern = Optimizer::optimize_graph_pattern(pattern);
                 }
@@ -714,6 +717,7 @@ impl PreparedQuery<'_> {
                 pattern, base_iri, ..
             } => {
                 let mut pattern = GraphPattern::from(pattern);
+                scope_blank_node_labels(&mut pattern);
                 if !self.evaluator.without_optimizations {
                     pattern = Optimizer::optimize_graph_pattern(pattern);
                 }
@@ -739,6 +743,7 @@ impl PreparedQuery<'_> {
                 ..
             } => {
                 let mut pattern = GraphPattern::from(pattern);
+                scope_blank_node_labels(&mut pattern);
                 if !self.evaluator.without_optimizations {
                     pattern = Optimizer::optimize_graph_pattern(pattern);
                 }
@@ -763,6 +768,7 @@ impl PreparedQuery<'_> {
                 pattern, base_iri, ..
             } => {
                 let mut pattern = GraphPattern::from(pattern);
+                scope_blank_node_labels(&mut pattern);
                 if !self.evaluator.without_optimizations {
                     pattern = Optimizer::optimize_graph_pattern(pattern);
                 }
@@ -872,6 +878,7 @@ impl PreparedDeleteInsertUpdate<'_> {
         dataset: impl QueryableDataset<'b>,
     ) -> Result<DeleteInsertIter<'b>, QueryEvaluationError> {
         let mut pattern = GraphPattern::from(self.pattern);
+        scope_blank_node_labels(&mut pattern);
         if !self.evaluator.without_optimizations {
             pattern = Optimizer::optimize_graph_pattern(pattern);
         }
