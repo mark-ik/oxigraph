@@ -17,7 +17,7 @@ pub use error::{JsonLdErrorCode, JsonLdParseError, JsonLdSyntaxError, TextPositi
 #[cfg(feature = "async-tokio")]
 pub use from_rdf::TokioAsyncWriterJsonLdSerializer;
 pub use from_rdf::{JsonLdSerializer, WriterJsonLdSerializer};
-pub use profile::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet};
+pub use profile::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet, JsonLdRdfDirection};
 #[cfg(feature = "async-tokio")]
 pub use to_rdf::TokioAsyncReaderJsonLdParser;
 pub use to_rdf::{JsonLdParser, JsonLdPrefixesIter, ReaderJsonLdParser, SliceJsonLdParser};

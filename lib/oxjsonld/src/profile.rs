@@ -278,3 +278,46 @@ impl JsonLdProcessingMode {
         }
     }
 }
+
+/// How to write in RDF the [base direction](https://www.w3.org/TR/json-ld11/#dfn-base-direction) of a string.
+///
+/// It extends the [`rdfDirection` option from the algorithm specification](https://www.w3.org/TR/json-ld11-api/#dom-jsonldoptions-rdfdirection)
+/// with RDF 1.2 directional language-tagged strings.
+#[derive(Eq, PartialEq, Debug, Clone, Copy, Hash, Default)]
+#[non_exhaustive]
+pub enum JsonLdRdfDirection {
+    /// The direction is dropped, it is what the specification does if the option is not set.
+    #[cfg_attr(not(feature = "rdf-12"), default)]
+    Drop,
+    /// An RDF 1.2 [directional language-tagged string](https://www.w3.org/TR/rdf12-concepts/#dfn-dir-lang-string).
+    ///
+    /// The direction is dropped if the string has no language, because RDF 1.2 does not allow it.
+    #[cfg(feature = "rdf-12")]
+    #[default]
+    DirLangString,
+    /// A literal with a datatype in the `https://www.w3.org/ns/i18n#` namespace.
+    I18nDatatype,
+    /// A blank node with the properties `rdf:value`, `rdf:language` and `rdf:direction`.
+    CompoundLiteral,
+}
+
+impl JsonLdRdfDirection {
+    /// From a string identifier of the specification.
+    ///
+    /// ```
+    /// use oxjsonld::JsonLdRdfDirection;
+    ///
+    /// assert_eq!(
+    ///     JsonLdRdfDirection::from_id("i18n-datatype"),
+    ///     Some(JsonLdRdfDirection::I18nDatatype)
+    /// );
+    /// ```
+    #[inline]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "i18n-datatype" => Some(Self::I18nDatatype),
+            "compound-literal" => Some(Self::CompoundLiteral),
+            _ => None,
+        }
+    }
+}

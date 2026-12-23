@@ -153,25 +153,9 @@ fn jsonld_to_rdf_testsuite() -> Result<()> {
     check_testsuite(
         "https://w3c.github.io/json-ld-api/tests/toRdf-manifest.jsonld",
         &[
-            // expandContext
-            "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te077",
             // produceGeneralizedRdf
             "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#t0118",
             "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te075",
-            // we always emit base direction when targeting RDF 1.2
-            #[cfg(feature = "rdf-12")]
-            "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi02",
-            #[cfg(feature = "rdf-12")]
-            "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi04",
-            #[cfg(feature = "rdf-12")]
-            "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi05",
-            #[cfg(feature = "rdf-12")]
-            "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi06",
-            // non-normative - rdfDirection
-            "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi09",
-            "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi10",
-            "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi11",
-            "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#tdi12",
             // specVersion json-ld-1.0
             "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te026",
             "https://w3c.github.io/json-ld-api/tests/toRdf-manifest#te071",

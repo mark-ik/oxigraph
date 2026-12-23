@@ -9,8 +9,8 @@ use oxigraph::io::{RdfFormat, RdfParser, RdfSerializer};
 use oxigraph::model::graph::CanonicalizationAlgorithm;
 use oxigraph::model::{BlankNode, Dataset, Quad, Term};
 use oxjsonld::{
-    JsonLdParser, JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet, JsonLdRemoteDocument,
-    JsonLdSyntaxError,
+    JsonLdParser, JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet, JsonLdRdfDirection,
+    JsonLdRemoteDocument, JsonLdSyntaxError,
 };
 use oxttl::n3::{N3Quad, N3Term};
 use std::collections::HashMap;
@@ -188,6 +188,31 @@ fn evaluate_jsonld_to_rdf_test(test: &Test) -> Result<()> {
         };
         processing_mode = opt;
     }
+    let mut rdf_direction = if test.id.as_str().starts_with("https://w3c.github.io/") {
+        // The W3C tests without this option expect the direction to be dropped
+        JsonLdRdfDirection::Drop
+    } else {
+        JsonLdRdfDirection::default()
+    };
+    if let Some(opt) = test.option.get(&jld::RDF_DIRECTION.into_owned()) {
+        let Term::Literal(opt) = opt else {
+            bail!("The rdfDirection must be a literal");
+        };
+        let Some(opt) = JsonLdRdfDirection::from_id(opt.value()) else {
+            bail!("The rdfDirection '{}' is not supported", opt.value());
+        };
+        rdf_direction = opt;
+    }
+    let mut parser = JsonLdParser::new()
+        .with_profile(profile)
+        .with_processing_mode(processing_mode)
+        .with_rdf_direction(rdf_direction);
+    if let Some(opt) = test.option.get(&jld::EXPAND_CONTEXT.into_owned()) {
+        let Term::NamedNode(opt) = opt else {
+            bail!("The expandContext must be an IRI");
+        };
+        parser = parser.with_expand_context(read_file_to_string(opt.as_str())?);
+    }
     let base_url = test.option.get(&jld::BASE.into_owned()).and_then(|t| {
         if let Term::NamedNode(i) = t {
             Some(i.as_str())
@@ -201,7 +226,7 @@ fn evaluate_jsonld_to_rdf_test(test: &Test) -> Result<()> {
         .any(|t| t.as_ref() == jld::POSITIVE_EVALUATION_TEST)
     {
         let action = test.action.as_deref().context("No action found")?;
-        let mut actual_dataset = parse_json_ld(action, profile, processing_mode, base_url)?
+        let mut actual_dataset = parse_json_ld(action, parser.clone(), base_url)?
             .with_context(|| format!("Parse error on file {action}"))?;
         actual_dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
         let results = test.result.as_ref().context("No tests result found")?;
@@ -220,7 +245,7 @@ fn evaluate_jsonld_to_rdf_test(test: &Test) -> Result<()> {
         .any(|t| t.as_ref() == jld::NEGATIVE_EVALUATION_TEST)
     {
         let action = test.action.as_deref().context("No action found")?;
-        let result = parse_json_ld(action, profile, processing_mode, base_url)?;
+        let result = parse_json_ld(action, parser.clone(), base_url)?;
         ensure!(
             result.is_err(),
             "Properly parsed file even if it should not"
@@ -241,7 +266,7 @@ fn evaluate_jsonld_to_rdf_test(test: &Test) -> Result<()> {
         .any(|t| t.as_ref() == jld::POSITIVE_SYNTAX_TEST)
     {
         let action = test.action.as_deref().context("No action found")?;
-        parse_json_ld(action, profile, processing_mode, base_url)?
+        parse_json_ld(action, parser.clone(), base_url)?
             .with_context(|| format!("Parse error on file {action}"))?;
         Ok(())
     } else {
@@ -343,13 +368,10 @@ fn n3_to_dataset(quads: Vec<N3Quad>) -> Dataset {
 
 fn parse_json_ld(
     url: &str,
-    profile: JsonLdProfileSet,
-    processing_mode: JsonLdProcessingMode,
+    parser: JsonLdParser,
     base_url: Option<&str>,
 ) -> Result<Result<Dataset, JsonLdSyntaxError>> {
-    Ok(JsonLdParser::new()
-        .with_profile(profile)
-        .with_processing_mode(processing_mode)
+    Ok(parser
         .with_base_iri(base_url.unwrap_or(url))?
         .for_slice(&read_file_to_string(url)?)
         .with_load_document_callback(|url, _| {

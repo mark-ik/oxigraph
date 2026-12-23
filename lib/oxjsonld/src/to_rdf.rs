@@ -3,7 +3,7 @@ use crate::context::{JsonLdLoadDocumentOptions, JsonLdRemoteDocument, JsonLdTerm
 use crate::error::{JsonLdParseError, JsonLdSyntaxError};
 use crate::expansion::{JsonLdEvent, JsonLdExpansionConverter, JsonLdValue};
 use crate::nesting::JsonNesting;
-use crate::profile::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet};
+use crate::profile::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet, JsonLdRdfDirection};
 #[cfg(feature = "async-tokio")]
 use json_event_parser::TokioAsyncReaderJsonParser;
 use json_event_parser::{JsonEvent, ReaderJsonParser, SliceJsonParser, WriterJsonSerializer};
@@ -11,7 +11,7 @@ use oxiri::{Iri, IriParseError};
 #[cfg(feature = "rdf-12")]
 use oxrdf::BaseDirection;
 use oxrdf::vocab::{rdf, xsd};
-use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedNodeRef, NamedOrBlankNode, Quad};
+use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedNodeRef, NamedOrBlankNode, Quad, Term};
 use std::error::Error;
 use std::fmt::Write;
 use std::io::Read;
@@ -20,6 +20,11 @@ use std::str;
 use std::str::FromStr;
 #[cfg(feature = "async-tokio")]
 use tokio::io::AsyncRead;
+
+const RDF_DIRECTION: NamedNodeRef<'_> =
+    NamedNodeRef::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#direction");
+const RDF_LANGUAGE: NamedNodeRef<'_> =
+    NamedNodeRef::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#language");
 
 /// A [JSON-LD](https://www.w3.org/TR/json-ld/) parser.
 ///
@@ -67,6 +72,8 @@ pub struct JsonLdParser {
     lenient: bool,
     profile: JsonLdProfileSet,
     base: Option<Iri<String>>,
+    expand_context: Option<Vec<u8>>,
+    rdf_direction: JsonLdRdfDirection,
     max_nesting: usize,
 }
 
@@ -78,6 +85,8 @@ impl Default for JsonLdParser {
             lenient: false,
             profile: JsonLdProfileSet::default(),
             base: None,
+            expand_context: None,
+            rdf_direction: JsonLdRdfDirection::default(),
             max_nesting: DEFAULT_MAX_NESTING,
         }
     }
@@ -156,6 +165,68 @@ impl JsonLdParser {
     pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
         self.base = Some(Iri::parse(base_iri.into())?);
         Ok(self)
+    }
+
+    /// JSON context to apply to the document before its own contexts.
+    ///
+    /// It is either a context or an object with a `@context` entry.
+    /// It is useful for example for the context that an HTTP `Link` header gives to a JSON document.
+    ///
+    /// It corresponds to the [`expandContext` option from the algorithm specification](https://www.w3.org/TR/json-ld-api/#dom-jsonldoptions-expandcontext).
+    ///
+    /// ```
+    /// use oxjsonld::JsonLdParser;
+    /// use oxrdf::NamedNodeRef;
+    ///
+    /// let context = r#"{"@context": {"name": "http://schema.org/name"}}"#;
+    /// let file = r#"{"@id": "http://example.com/foo", "name": "Foo"}"#;
+    ///
+    /// let schema_name = NamedNodeRef::new("http://schema.org/name")?;
+    /// let mut count = 0;
+    /// for quad in JsonLdParser::new()
+    ///     .with_expand_context(context)
+    ///     .for_slice(file)
+    /// {
+    ///     if quad?.predicate == schema_name {
+    ///         count += 1;
+    ///     }
+    /// }
+    /// assert_eq!(1, count);
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    #[inline]
+    pub fn with_expand_context(mut self, context: impl Into<Vec<u8>>) -> Self {
+        self.expand_context = Some(context.into());
+        self
+    }
+
+    /// Sets how to write the base direction of the strings.
+    ///
+    /// It corresponds to the [`rdfDirection` option from the algorithm specification](https://www.w3.org/TR/json-ld-api/#dom-jsonldoptions-rdfdirection).
+    ///
+    /// ```
+    /// use oxjsonld::{JsonLdParser, JsonLdRdfDirection};
+    ///
+    /// let file = r#"{
+    ///     "@id": "http://example.com/foo",
+    ///     "http://schema.org/name": {"@value": "Foo", "@language": "en", "@direction": "ltr"}
+    /// }"#;
+    ///
+    /// for quad in JsonLdParser::new()
+    ///     .with_rdf_direction(JsonLdRdfDirection::I18nDatatype)
+    ///     .for_slice(file)
+    /// {
+    ///     assert_eq!(
+    ///         quad?.object.to_string(),
+    ///         "\"Foo\"^^<https://www.w3.org/ns/i18n#en_ltr>"
+    ///     );
+    /// }
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    #[inline]
+    pub fn with_rdf_direction(mut self, rdf_direction: JsonLdRdfDirection) -> Self {
+        self.rdf_direction = rdf_direction;
+        self
     }
 
     /// Sets the maximal number of JSON arrays and objects nested in each other, in the document and in each remote context.
@@ -322,12 +393,14 @@ impl JsonLdParser {
                 self.profile.contains(JsonLdProfile::Streaming),
                 self.lenient,
                 self.processing_mode,
+                self.expand_context,
                 self.max_nesting,
             ),
             expended_events: Vec::new(),
             to_rdf: JsonLdToRdfConverter {
                 state: vec![JsonLdToRdfState::Graph(Some(GraphName::DefaultGraph))],
                 lenient: self.lenient,
+                rdf_direction: self.rdf_direction,
                 replay: Vec::new(),
             },
             json_error: false,
@@ -974,6 +1047,7 @@ enum JsonLdToRdfState {
 struct JsonLdToRdfConverter {
     state: Vec<JsonLdToRdfState>,
     lenient: bool,
+    rdf_direction: JsonLdRdfDirection,
     /// Buffered events that are ready to be converted, the first one at the end
     replay: Vec<JsonLdEvent>,
 }
@@ -1102,10 +1176,7 @@ impl JsonLdToRdfConverter {
                     direction,
                 } => {
                     self.state.push(state);
-                    self.emit_quad_for_new_literal(
-                        self.convert_literal(value, language, direction, r#type),
-                        results,
-                    )
+                    self.emit_quads_for_new_value(value, language, direction, r#type, results)
                 }
                 JsonLdEvent::Json(value) => {
                     self.state.push(state);
@@ -1144,10 +1215,7 @@ impl JsonLdToRdfConverter {
                     direction,
                 } => {
                     self.add_new_list_node_state(current_node, results);
-                    self.emit_quad_for_new_literal(
-                        self.convert_literal(value, language, direction, r#type),
-                        results,
-                    )
+                    self.emit_quads_for_new_value(value, language, direction, r#type, results)
                 }
                 JsonLdEvent::Json(value) => {
                     self.add_new_list_node_state(current_node, results);
@@ -1257,7 +1325,61 @@ impl JsonLdToRdfConverter {
         }
     }
 
-    fn emit_quad_for_new_literal(&self, literal: Option<Literal>, results: &mut Vec<Quad>) {
+    fn emit_quads_for_new_value(
+        &self,
+        value: JsonLdValue,
+        language: Option<String>,
+        direction: Option<&'static str>,
+        r#type: Option<String>,
+        results: &mut Vec<Quad>,
+    ) {
+        let (Some(direction), JsonLdRdfDirection::CompoundLiteral) =
+            (direction, self.rdf_direction)
+        else {
+            self.emit_quad_for_new_literal(
+                self.convert_literal(value, language, direction, r#type),
+                results,
+            );
+            return;
+        };
+        let Some(value) = self.convert_literal(value, None, None, None) else {
+            return;
+        };
+        let language = if let Some(language) = language {
+            let Some(language) = self.normalize_language(language) else {
+                return;
+            };
+            Some(language)
+        } else {
+            None
+        };
+        let id = BlankNode::default();
+        let quads_count = results.len();
+        self.emit_quad_for_new_literal(Some(id.clone()), results);
+        if results.len() == quads_count {
+            return;
+        }
+        let Some(graph_name) = self.last_graph_name() else {
+            return;
+        };
+        results.push(Quad::new(id.clone(), rdf::VALUE, value, graph_name.clone()));
+        if let Some(language) = language {
+            results.push(Quad::new(
+                id.clone(),
+                RDF_LANGUAGE,
+                Literal::new_simple_literal(language),
+                graph_name.clone(),
+            ));
+        }
+        results.push(Quad::new(
+            id,
+            RDF_DIRECTION,
+            Literal::new_simple_literal(direction),
+            graph_name.clone(),
+        ));
+    }
+
+    fn emit_quad_for_new_literal(&self, literal: Option<impl Into<Term>>, results: &mut Vec<Quad>) {
         let Some(literal) = literal else {
             return;
         };
@@ -1324,7 +1446,16 @@ impl JsonLdToRdfConverter {
         }
     }
 
-    #[cfg_attr(not(feature = "rdf-12"), expect(unused_variables))]
+    /// Validates the language and puts it in lower case, `None` if it is invalid.
+    fn normalize_language(&self, language: String) -> Option<String> {
+        if self.lenient {
+            Some(language.to_ascii_lowercase())
+        } else {
+            let literal = Literal::new_language_tagged_literal("", language).ok()?;
+            Some(literal.language()?.into())
+        }
+    }
+
     fn convert_literal(
         &self,
         value: JsonLdValue,
@@ -1337,11 +1468,28 @@ impl JsonLdToRdfConverter {
         } else {
             None
         };
+        if let (Some(direction), JsonLdRdfDirection::I18nDatatype) = (direction, self.rdf_direction)
+        {
+            let value = self.convert_literal(value, None, None, None)?;
+            let language = if let Some(language) = language {
+                self.normalize_language(language)?
+            } else {
+                String::new()
+            };
+            return Some(Literal::new_typed_literal(
+                value.value(),
+                NamedNode::new_unchecked(format!(
+                    "https://www.w3.org/ns/i18n#{language}_{direction}"
+                )),
+            ));
+        }
         Some(match value {
             JsonLdValue::String(value) => {
                 if let Some(language) = language {
                     #[cfg(feature = "rdf-12")]
-                    if let Some(direction) = direction {
+                    if let (Some(direction), JsonLdRdfDirection::DirLangString) =
+                        (direction, self.rdf_direction)
+                    {
                         if r#type.is_some_and(|t| t != rdf::DIR_LANG_STRING) {
                             return None; // Expansion already returns an error
                         }

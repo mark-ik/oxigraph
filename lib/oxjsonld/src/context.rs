@@ -1526,7 +1526,7 @@ pub fn is_keyword(value: &str) -> bool {
     )
 }
 
-fn json_slice_to_node(data: &[u8], max_nesting: usize) -> Result<JsonNode, JsonLdSyntaxError> {
+pub fn json_slice_to_node(data: &[u8], max_nesting: usize) -> Result<JsonNode, JsonLdSyntaxError> {
     let mut parser = SliceJsonParser::new(data);
     let mut nesting = JsonNesting::new(max_nesting);
     json_node_from_events(std::iter::from_fn(|| match parser.parse_next() {

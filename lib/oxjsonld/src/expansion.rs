@@ -1,6 +1,7 @@
 use crate::context::{
     JsonLdContext, JsonLdContextProcessor, JsonLdLoadDocumentOptions, JsonLdRemoteDocument,
-    JsonLdTermDefinition, has_keyword_form, is_keyword, json_node_from_events,
+    JsonLdTermDefinition, JsonNode, has_keyword_form, is_keyword, json_node_from_events,
+    json_slice_to_node,
 };
 use crate::error::JsonLdErrorCode;
 use crate::profile::JsonLdProcessingMode;
@@ -239,6 +240,8 @@ pub struct JsonLdExpansionConverter {
     base_url: Option<Iri<String>>,
     context_processor: JsonLdContextProcessor,
     root_context: Arc<JsonLdContext>,
+    /// Context to apply before the first event, not done before because its processing might load documents
+    expand_context: Option<Vec<u8>>,
     /// Buffered events that are ready to be converted, the first one at the end
     replay: Vec<JsonEvent<'static>>,
 }
@@ -250,6 +253,7 @@ impl JsonLdExpansionConverter {
         streaming: bool,
         lenient: bool,
         processing_mode: JsonLdProcessingMode,
+        expand_context: Option<Vec<u8>>,
         max_nesting: usize,
     ) -> Self {
         let root_context = Arc::new(JsonLdContext::new_empty(base_url.clone()));
@@ -277,6 +281,7 @@ impl JsonLdExpansionConverter {
                 load_document_callback: None,
             },
             root_context,
+            expand_context,
             replay: Vec::new(),
         }
     }
@@ -316,12 +321,42 @@ impl JsonLdExpansionConverter {
         true
     }
 
+    fn apply_expand_context(&mut self, context: &[u8], errors: &mut Vec<JsonLdSyntaxError>) {
+        let context = match json_slice_to_node(context, self.context_processor.max_nesting) {
+            Ok(JsonNode::Object(mut context)) => context
+                .remove("@context")
+                .unwrap_or(JsonNode::Object(context)),
+            Ok(context) => context,
+            Err(e) => {
+                errors.push(e);
+                return;
+            }
+        };
+        let context = Arc::new(self.context_processor.process_context(
+            &self.root_context,
+            context,
+            self.base_url.as_ref(),
+            &mut Vec::new(),
+            false,
+            true,
+            true,
+            errors,
+        ));
+        if let Some(JsonLdExpansionState::Element { active_context, .. }) = self.state.last_mut() {
+            *active_context = Arc::clone(&context);
+        }
+        self.root_context = context;
+    }
+
     pub fn convert_event(
         &mut self,
         event: JsonEvent<'_>,
         results: &mut Vec<JsonLdEvent>,
         errors: &mut Vec<JsonLdSyntaxError>,
     ) {
+        if let Some(context) = self.expand_context.take() {
+            self.apply_expand_context(&context, errors);
+        }
         if event == JsonEvent::Eof {
             self.is_end = true;
             if self.state.is_empty() {
