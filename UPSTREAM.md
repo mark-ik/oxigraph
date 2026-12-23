@@ -84,6 +84,9 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 832346c2 | none | `CancellationToken::with_check`: a token that cancels itself, for a time limit. |
 | f1bcd97b | none | `QuerySolution::into_values`: the values of a row without a copy. |
 | a78e30bd | none | `SELECT *` keeps the order in which the query names its variables, as W3C's CSV tests want. |
+| 0b80c957 | none | For loop joins check the cancellation token. |
+| 68fc8ac0 | none | EXISTS is evaluated after the other operands of `&&` and `\|\|`. |
+| 65d33708 | 6b243ab1, 6caac536, aadee626 (in part) | Joins are ordered by their estimated cost, see below. |
 
 ## Re-expressed fixes
 
@@ -118,11 +121,29 @@ input, so a deep one overflowed the stack, which ends the process.
 again for each alternative of the grammar, so the time doubled at each nested level.
 
 **Planning.** `sparopt` can't be cancelled, and its time grew with the 4th power of the
-number of joined patterns: 255 patterns with the same subject took 33 s, and take 3 ms
+number of joined patterns: 255 patterns with the same subject took 33 s, and take 76 ms
 now. The plan could also change the answer, because a pattern in a for loop join sees
 the variables of the outer part. `testsuite/oxigraph-tests` has a test for each case
 that was found: MINUS, LIMIT, BIND, EXISTS and zero-length paths in a for loop, a FILTER
 with a MINUS in an EXISTS, `GRAPH ?g` pushed in a MINUS.
+
+**Order of the joins.** The plan with the lowest estimated cost is taken (`join_planner.rs`
+and `estimate.rs` of `sparopt`). Upstream orders joins by a fixed guess for each shape of
+pattern and uses a for loop whenever it can.
+
+- A dataset can tell how many quads a pattern has, how many different terms these have in
+  each place, and how unevenly they use them (`estimate_internal_quads` of
+  `QueryableDataset`). Without it the planner guesses as before.
+- A join is a hash join or a for loop, whichever is cheaper, and OPTIONAL too. MINUS becomes
+  FILTER NOT EXISTS if its left side is small. Two groups of patterns can be joined before
+  they are joined with each other.
+- A plan that returns its first solution early is preferred, unless something above it needs
+  all the solutions anyway.
+- Nested patterns are planned with what the outer ones bind. This follows `6b243ab1`,
+  `6caac536` and `aadee626`, which are for the optimizer of 0.6.
+- `lib/spareval/tests/plans.rs` evaluates each query without a plan and with plans that come
+  from no, exact and random estimates, and compares the solutions. The random ones matter: a
+  plan that gives a wrong answer is only found if something chooses it.
 
 **Errors.** An error raised in an EXISTS or skipped by an OFFSET was lost, so a
 cancelled query could end like a complete one.
