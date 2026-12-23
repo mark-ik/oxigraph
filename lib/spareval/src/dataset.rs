@@ -1,8 +1,9 @@
 #[cfg(feature = "sparql-12")]
 use oxrdf::BaseDirection;
+use oxrdf::vocab::xsd;
 use oxrdf::{
-    BlankNode, Dataset, GraphNameRef, Literal, NamedNode, NamedOrBlankNodeRef, QuadRef, Term,
-    TermRef,
+    BlankNode, Dataset, GraphNameRef, Literal, NamedNode, NamedNodeRef, NamedOrBlankNodeRef,
+    QuadRef, Term, TermRef,
 };
 #[cfg(feature = "sparql-12")]
 use oxrdf::{NamedOrBlankNode, Triple};
@@ -612,6 +613,19 @@ impl From<bool> for ExpressionTerm {
 }
 
 impl ExpressionTerm {
+    /// Builds the term from the lexical form and the datatype of a literal, without building the literal first
+    ///
+    /// The datatype must be neither `rdf:langString` nor `rdf:dirLangString`.
+    pub fn from_typed_literal(value: &str, datatype: NamedNodeRef<'_>) -> Self {
+        if datatype == xsd::STRING {
+            return Self::StringLiteral(value.to_owned());
+        }
+        parse_typed_literal(value, datatype.as_str()).unwrap_or_else(|| Self::OtherTypedLiteral {
+            value: value.to_owned(),
+            datatype: datatype.into_owned(),
+        })
+    }
+
     /// Computes the term [Effective boolean value](https://www.w3.org/TR/sparql11-query/#ebv)
     pub(crate) fn effective_boolean_value(&self) -> Option<bool> {
         match self {
@@ -843,6 +857,32 @@ impl<'a> From<&'a TermCow<'a>> for TermRef<'a> {
         match value {
             TermCow::Owned(t) => t.as_ref(),
             TermCow::Borrowed(t) => *t,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_typed_literal_gives_what_the_literal_gives() {
+        for (value, datatype) in [
+            ("a", "http://www.w3.org/2001/XMLSchema#string"),
+            ("01", "http://www.w3.org/2001/XMLSchema#integer"),
+            ("a", "http://www.w3.org/2001/XMLSchema#integer"),
+            ("300", "http://www.w3.org/2001/XMLSchema#byte"),
+            ("1.0E3", "http://www.w3.org/2001/XMLSchema#double"),
+            ("a", "http://example.com/datatype"),
+        ] {
+            let datatype = NamedNodeRef::new_unchecked(datatype);
+            let literal = Literal::new_typed_literal(value, datatype);
+            let term = ExpressionTerm::from_typed_literal(value, datatype);
+            assert!(
+                term == Term::from(literal.clone()).into(),
+                "the one of {literal} is {}",
+                Term::from(term)
+            );
         }
     }
 }
