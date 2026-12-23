@@ -1168,12 +1168,14 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                             self.graph_pattern_evaluator(&right, encoded_variables);
                         stat_children.push(right_stats);
                         let right = right?;
+                        let cancellation_token = self.dataset.cancellation_token.clone();
                         return Ok(Rc::new(move |from| {
                             Box::new(ForLoopLeftJoinIterator {
                                 right_evaluator: Rc::clone(&right),
                                 left_iter: left(from.clone()),
                                 current_right: Box::new(empty()),
                                 left_tuple_to_yield: None,
+                                cancellation_token: cancellation_token.clone(),
                             })
                         }));
                     }
@@ -1181,11 +1183,19 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 let (right, right_stats) = self.graph_pattern_evaluator(right, encoded_variables);
                 stat_children.push(right_stats);
                 let right = right?;
+                let cancellation_token = self.dataset.cancellation_token.clone();
                 Rc::new(move |from| {
                     let right = Rc::clone(&right);
-                    Box::new(left(from.clone()).flat_map(move |t| match t {
-                        Ok(t) => right(t),
-                        Err(e) => Box::new(once(Err(e))),
+                    let cancellation_token = cancellation_token.clone();
+                    Box::new(left(from.clone()).flat_map(move |t| {
+                        match t.and_then(|t| {
+                            // The right side might not read any quad
+                            cancellation_token.ensure_alive()?;
+                            Ok(t)
+                        }) {
+                            Ok(t) => right(t),
+                            Err(e) => Box::new(once(Err(e))),
+                        }
                     }))
                 })
             }
@@ -3494,6 +3504,7 @@ struct ForLoopLeftJoinIterator<'a, T> {
     left_iter: InternalTuplesIterator<'a, T>,
     current_right: InternalTuplesIterator<'a, T>,
     left_tuple_to_yield: Option<InternalTuple<T>>,
+    cancellation_token: CancellationToken,
 }
 
 #[cfg(feature = "sep-0006")]
@@ -3516,6 +3527,9 @@ impl<T: Clone> Iterator for ForLoopLeftJoinIterator<'_, T> {
                 Ok(left_tuple) => left_tuple,
                 Err(error) => return Some(Err(error)),
             };
+            if let Err(error) = self.cancellation_token.ensure_alive() {
+                return Some(Err(error));
+            }
             self.current_right = (self.right_evaluator)(left_tuple.clone());
             self.left_tuple_to_yield = Some(left_tuple);
         }

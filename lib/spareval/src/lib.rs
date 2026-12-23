@@ -1287,6 +1287,10 @@ mod tests {
             "SELECT * WHERE { VALUES ?x { 1 2 3 } VALUES ?y { 1 2 } }",
             "SELECT * WHERE { VALUES ?s { <http://example.com/s> } ?s <http://example.com/p> ?o }",
             "SELECT * WHERE { VALUES ?s { <http://example.com/s> } OPTIONAL { ?s <http://example.com/p> ?o } }",
+            #[cfg(feature = "sep-0006")]
+            "SELECT * WHERE { VALUES ?x { 1 2 3 } LATERAL { VALUES ?y { 1 2 } } }",
+            #[cfg(feature = "sep-0006")]
+            "SELECT * WHERE { VALUES ?x { 1 2 3 } LATERAL { OPTIONAL { VALUES ?y { 1 2 } } } }",
         ] {
             let query = SparqlParser::new().parse_query(query).unwrap();
             let results = QueryEvaluator::new()
