@@ -598,8 +598,10 @@ enum SelectionMember {
 #[derive(Default)]
 enum SelectionVariables {
     Explicit(Vec<SelectionMember>),
-    #[default]
     Star,
+    /// No SELECT clause: CONSTRUCT, DESCRIBE and ASK
+    #[default]
+    AllInScope,
 }
 
 #[derive(Default)]
@@ -622,7 +624,7 @@ fn build_select(
     let mut with_aggregate = false;
 
     // GROUP BY
-    let aggregates = state.aggregates.pop().unwrap_or_default();
+    let aggregates = state.aggregates.pop().flatten().unwrap_or_default();
     if group.is_none() && !aggregates.is_empty() {
         group = Some((vec![], vec![]));
     }
@@ -703,10 +705,10 @@ fn build_select(
             }
             true
         }
-        SelectionVariables::Star => {
-            if with_aggregate {
-                return Err("SELECT * is not authorized with GROUP BY");
-            }
+        SelectionVariables::Star if with_aggregate => {
+            return Err("SELECT * is not authorized with GROUP BY");
+        }
+        SelectionVariables::Star | SelectionVariables::AllInScope => {
             // TODO: is it really useful to do a projection?
             p.on_in_scope_variable(|v| {
                 if !pv.contains(v) {
@@ -975,7 +977,8 @@ pub struct ParserState {
     custom_aggregate_functions: HashSet<NamedNode>,
     used_bnodes: HashSet<BlankNode>,
     currently_used_bnodes: HashSet<BlankNode>,
-    aggregates: Vec<Vec<(Variable, AggregateExpression)>>,
+    /// One element per nested clause, `None` where aggregates are not allowed
+    aggregates: Vec<Option<Vec<(Variable, AggregateExpression)>>>,
 }
 
 impl ParserState {
@@ -1007,7 +1010,11 @@ impl ParserState {
     }
 
     fn new_aggregation(&mut self, agg: AggregateExpression) -> Result<Variable, &'static str> {
-        let aggregates = self.aggregates.last_mut().ok_or("Unexpected aggregate")?;
+        let aggregates = self
+            .aggregates
+            .last_mut()
+            .and_then(Option::as_mut)
+            .ok_or("Unexpected aggregate")?;
         if let AggregateExpression::FunctionCall { expr, .. } = &agg {
             if aggregates.iter().any(|(v, _)| mentions_variable(expr, v)) {
                 return Err("An aggregate can not be used inside of an other aggregate");
@@ -1142,7 +1149,7 @@ parser! {
             }
         }
         rule Selection_init() = {
-            state.aggregates.push(Vec::new())
+            state.aggregates.push(Some(Vec::new()))
         }
         rule SelectClause_option() -> SelectionOption =
             i("DISTINCT") { SelectionOption::Distinct } /
@@ -1156,7 +1163,7 @@ parser! {
             "(" _ e:Expression() _ i("AS") _ v:Var() _ ")" _ { SelectionMember::Expression(e, v) }
 
         rule ConstructQuery() -> Query =
-            i("CONSTRUCT") _ c:ConstructTemplate() ConstructQuery_clear() _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("CONSTRUCT") _ c:ConstructTemplate() ConstructQuery_clear() _ d:DatasetClauses() _ w:WhereClause() _ Selection_init() g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Construct {
                     template: c,
                     dataset: d,
@@ -1164,7 +1171,7 @@ parser! {
                     base_iri: state.base_iri.clone()
                 })
             } /
-            i("CONSTRUCT") _ d:DatasetClauses() _ i("WHERE") _ "{" _ c:ConstructQuery_optional_triple_template() _ "}" _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("CONSTRUCT") _ d:DatasetClauses() _ i("WHERE") _ "{" _ c:ConstructQuery_optional_triple_template() _ "}" _ Selection_init() g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Construct {
                     template: c.clone(),
                     dataset: d,
@@ -1183,14 +1190,14 @@ parser! {
         rule ConstructQuery_optional_triple_template() -> Vec<TriplePattern> = TriplesTemplate() / { Vec::new() }
 
         rule DescribeQuery() -> Query =
-            i("DESCRIBE") _ "*" _ d:DatasetClauses() _ w:WhereClause()? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("DESCRIBE") _ "*" _ d:DatasetClauses() _ w:WhereClause()? _ Selection_init() g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Describe {
                     dataset: d,
                     pattern: build_select(Selection::default(), w.unwrap_or_default(), g, h, o, l, v, state)?,
                     base_iri: state.base_iri.clone()
                 })
             } /
-            i("DESCRIBE") _ p:DescribeQuery_item()+ _ d:DatasetClauses() _ w:WhereClause()? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("DESCRIBE") _ p:DescribeQuery_item()+ _ d:DatasetClauses() _ w:WhereClause()? _ Selection_init() g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Describe {
                     dataset: d,
                     pattern: build_select(Selection {
@@ -1205,7 +1212,7 @@ parser! {
             }
         rule DescribeQuery_item() -> NamedNodePattern = i:VarOrIri() _ { i }
 
-        rule AskQuery() -> Query = i("ASK") _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+        rule AskQuery() -> Query = i("ASK") _ d:DatasetClauses() _ w:WhereClause() _ Selection_init() g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
             Ok(Query::Ask {
                 dataset: d,
                 pattern: build_select(Selection::default(), w, g, h, o, l, v, state)?,
@@ -1243,8 +1250,12 @@ parser! {
 
         rule SourceSelector() -> NamedNode = iri()
 
-        rule WhereClause() -> GraphPattern = i("WHERE")? _ p:GroupGraphPattern() {
+        rule WhereClause() -> GraphPattern = i("WHERE")? _ WhereClause_init() p:GroupGraphPattern() {
+            state.aggregates.pop();
             p
+        }
+        rule WhereClause_init() = {
+            state.aggregates.push(None)
         }
 
         rule GroupClause() -> (Vec<Variable>, Vec<(Expression,Variable)>) = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ {
