@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::mem::take;
 use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 pub enum JsonLdEvent {
@@ -238,6 +239,8 @@ pub struct JsonLdExpansionConverter {
     base_url: Option<Iri<String>>,
     context_processor: JsonLdContextProcessor,
     root_context: Arc<JsonLdContext>,
+    /// Buffered events that are ready to be converted, the first one at the end
+    replay: Vec<JsonEvent<'static>>,
 }
 
 #[expect(clippy::expect_used)]
@@ -247,6 +250,7 @@ impl JsonLdExpansionConverter {
         streaming: bool,
         lenient: bool,
         processing_mode: JsonLdProcessingMode,
+        max_nesting: usize,
     ) -> Self {
         let root_context = Arc::new(JsonLdContext::new_empty(base_url.clone()));
         Self {
@@ -267,10 +271,13 @@ impl JsonLdExpansionConverter {
                 processing_mode,
                 lenient,
                 max_context_recursion: MAX_CONTEXT_RECURSION,
+                max_nesting,
+                open_term_definitions: AtomicUsize::new(0),
                 remote_context_cache: Arc::new(Mutex::new(HashMap::new())), /* TODO: share in the parser */
                 load_document_callback: None,
             },
             root_context,
+            replay: Vec::new(),
         }
     }
 
@@ -292,6 +299,21 @@ impl JsonLdExpansionConverter {
     ) -> Self {
         self.context_processor.load_document_callback = Some(Arc::new(callback));
         self
+    }
+
+    /// Converts one of the events that have been buffered and are now ready to be converted.
+    ///
+    /// Returns `false` if there are none. This must be the case before converting a new event with [`Self::convert_event`].
+    pub fn replay_event(
+        &mut self,
+        results: &mut Vec<JsonLdEvent>,
+        errors: &mut Vec<JsonLdSyntaxError>,
+    ) -> bool {
+        let Some(event) = self.replay.pop() else {
+            return false;
+        };
+        self.convert_event(event, results, errors);
+        true
     }
 
     pub fn convert_event(
@@ -623,18 +645,19 @@ impl JsonLdExpansionConverter {
                     // We first sort types by key
                     type_data.sort_by(|(k1, _), (k2, _)| k1.cmp(k2));
                     // We first process @type and @id then others, then graph
+                    // Converting the events here would recurse for each nested object
+                    let replay_start = self.replay.len();
                     for (key, value) in type_data
                         .into_iter()
                         .chain(id_data)
                         .chain(other_data)
                         .chain(graph_data)
                     {
-                        self.convert_event(JsonEvent::ObjectKey(key.into()), results, errors);
-                        for event in value {
-                            self.convert_event(event, results, errors);
-                        }
+                        self.replay.push(JsonEvent::ObjectKey(key.into()));
+                        self.replay.extend(value);
                     }
-                    self.convert_event(JsonEvent::EndObject, results, errors);
+                    self.replay.push(JsonEvent::EndObject);
+                    self.replay[replay_start..].reverse();
                 } else {
                     self.state
                         .push(JsonLdExpansionState::ObjectOrContainerStart {

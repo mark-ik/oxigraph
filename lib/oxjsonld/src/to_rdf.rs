@@ -1,6 +1,8 @@
+use crate::DEFAULT_MAX_NESTING;
 use crate::context::{JsonLdLoadDocumentOptions, JsonLdRemoteDocument, JsonLdTermDefinition};
 use crate::error::{JsonLdParseError, JsonLdSyntaxError};
 use crate::expansion::{JsonLdEvent, JsonLdExpansionConverter, JsonLdValue};
+use crate::nesting::JsonNesting;
 use crate::profile::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet};
 #[cfg(feature = "async-tokio")]
 use json_event_parser::TokioAsyncReaderJsonParser;
@@ -58,13 +60,27 @@ use tokio::io::AsyncRead;
 /// assert_eq!(2, count);
 /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
 /// ```
-#[derive(Default, Clone)]
+#[derive(Clone)]
 #[must_use]
 pub struct JsonLdParser {
     processing_mode: JsonLdProcessingMode,
     lenient: bool,
     profile: JsonLdProfileSet,
     base: Option<Iri<String>>,
+    max_nesting: usize,
+}
+
+impl Default for JsonLdParser {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            processing_mode: JsonLdProcessingMode::default(),
+            lenient: false,
+            profile: JsonLdProfileSet::default(),
+            base: None,
+            max_nesting: DEFAULT_MAX_NESTING,
+        }
+    }
 }
 
 impl JsonLdParser {
@@ -140,6 +156,26 @@ impl JsonLdParser {
     pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
         self.base = Some(Iri::parse(base_iri.into())?);
         Ok(self)
+    }
+
+    /// Sets the maximal number of JSON arrays and objects nested in each other, in the document and in each remote context.
+    ///
+    /// Parsing stops with an error at the first array or object past this limit.
+    /// The time and memory needed to parse a document can be proportional to its size multiplied by its nesting.
+    ///
+    /// By default, 128 nested arrays and objects are allowed.
+    ///
+    /// ```
+    /// use oxjsonld::JsonLdParser;
+    ///
+    /// let file = r#"{"http://example.com/p": {"http://example.com/p": {"@id": "http://example.com/o"}}}"#;
+    /// assert_eq!(JsonLdParser::new().for_slice(file).filter_map(Result::ok).count(), 2);
+    /// assert!(JsonLdParser::new().with_max_nesting(2).for_slice(file).any(|quad| quad.is_err()));
+    /// ```
+    #[inline]
+    pub fn with_max_nesting(mut self, max_nesting: usize) -> Self {
+        self.max_nesting = max_nesting;
+        self
     }
 
     /// Parses a JSON-LD file from a [`Read`] implementation.
@@ -286,13 +322,16 @@ impl JsonLdParser {
                 self.profile.contains(JsonLdProfile::Streaming),
                 self.lenient,
                 self.processing_mode,
+                self.max_nesting,
             ),
             expended_events: Vec::new(),
             to_rdf: JsonLdToRdfConverter {
                 state: vec![JsonLdToRdfState::Graph(Some(GraphName::DefaultGraph))],
                 lenient: self.lenient,
+                replay: Vec::new(),
             },
             json_error: false,
+            nesting: JsonNesting::new(self.max_nesting),
         }
     }
 }
@@ -476,6 +515,9 @@ impl<R: Read> ReaderJsonLdParser<R> {
     }
 
     fn parse_step(&mut self) -> Result<(), JsonLdParseError> {
+        if self.inner.replay_event(&mut self.results, &mut self.errors) {
+            return Ok(());
+        }
         let event = self.json_parser.parse_next().inspect_err(|_| {
             self.inner.json_error = true;
         })?;
@@ -616,6 +658,9 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderJsonLdParser<R> {
     }
 
     async fn parse_step(&mut self) -> Result<(), JsonLdParseError> {
+        if self.inner.replay_event(&mut self.results, &mut self.errors) {
+            return Ok(());
+        }
         let event = self.json_parser.parse_next().await.inspect_err(|_| {
             self.inner.json_error = true;
         })?;
@@ -804,6 +849,9 @@ impl SliceJsonLdParser<'_> {
     }
 
     fn parse_step(&mut self) -> Result<(), JsonLdSyntaxError> {
+        if self.inner.replay_event(&mut self.results, &mut self.errors) {
+            return Ok(());
+        }
         let event = self.json_parser.parse_next().inspect_err(|_| {
             self.inner.json_error = true;
         })?;
@@ -849,6 +897,7 @@ struct InternalJsonLdParser {
     expended_events: Vec<JsonLdEvent>,
     to_rdf: JsonLdToRdfConverter,
     json_error: bool,
+    nesting: JsonNesting,
 }
 
 impl InternalJsonLdParser {
@@ -858,8 +907,32 @@ impl InternalJsonLdParser {
         results: &mut Vec<Quad>,
         errors: &mut Vec<JsonLdSyntaxError>,
     ) {
+        if let Err(error) = self.nesting.check(&event) {
+            errors.push(error);
+            self.json_error = true;
+            return;
+        }
         self.expansion
             .convert_event(event, &mut self.expended_events, errors);
+        self.convert_expended_events(results);
+    }
+
+    /// Converts one of the events buffered during the expansion. Returns `false` if there are none.
+    ///
+    /// Doing it one by one allows to return the quads without waiting for the end of the document.
+    fn replay_event(
+        &mut self,
+        results: &mut Vec<Quad>,
+        errors: &mut Vec<JsonLdSyntaxError>,
+    ) -> bool {
+        let is_replayed = self
+            .expansion
+            .replay_event(&mut self.expended_events, errors);
+        self.convert_expended_events(results);
+        is_replayed
+    }
+
+    fn convert_expended_events(&mut self, results: &mut Vec<Quad>) {
         for event in self.expended_events.drain(..) {
             self.to_rdf.convert_event(event, results);
         }
@@ -901,10 +974,19 @@ enum JsonLdToRdfState {
 struct JsonLdToRdfConverter {
     state: Vec<JsonLdToRdfState>,
     lenient: bool,
+    /// Buffered events that are ready to be converted, the first one at the end
+    replay: Vec<JsonLdEvent>,
 }
 
 impl JsonLdToRdfConverter {
     fn convert_event(&mut self, event: JsonLdEvent, results: &mut Vec<Quad>) {
+        self.convert_single_event(event, results);
+        while let Some(event) = self.replay.pop() {
+            self.convert_single_event(event, results);
+        }
+    }
+
+    fn convert_single_event(&mut self, event: JsonLdEvent, results: &mut Vec<Quad>) {
         #[expect(clippy::expect_used)]
         let state = self.state.pop().expect("Empty stack");
         match state {
@@ -922,9 +1004,8 @@ impl JsonLdToRdfConverter {
                             let id = self.convert_named_or_blank_node(id);
                             self.emit_quads_for_new_object(id.as_ref(), results);
                             self.state.push(JsonLdToRdfState::Object(id));
-                            for event in buffer {
-                                self.convert_event(event, results);
-                            }
+                            // Converting the events here would recurse for each nested object
+                            self.replay.extend(buffer.into_iter().rev());
                         }
                     }
                     JsonLdEvent::EndObject => {
@@ -939,11 +1020,9 @@ impl JsonLdToRdfConverter {
                             self.emit_quads_for_new_object(id.as_ref(), results);
                             if !buffer.is_empty() {
                                 self.state.push(JsonLdToRdfState::Object(id));
-                                for event in buffer {
-                                    self.convert_event(event, results);
-                                }
                                 // We properly end after playing the buffer
-                                self.convert_event(JsonLdEvent::EndObject, results);
+                                self.replay.push(JsonLdEvent::EndObject);
+                                self.replay.extend(buffer.into_iter().rev());
                             }
                         }
                     }

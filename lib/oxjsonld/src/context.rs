@@ -1,12 +1,14 @@
 use crate::error::{JsonLdErrorCode, JsonLdSyntaxError};
-use crate::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet};
-use json_event_parser::{JsonEvent, JsonSyntaxError, SliceJsonParser};
+use crate::nesting::JsonNesting;
+use crate::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet, MAX_OPEN_TERM_DEFINITIONS};
+use json_event_parser::{JsonEvent, SliceJsonParser};
 use oxiri::{Iri, IriRef};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::slice;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type LoadDocumentCallback = dyn Fn(
@@ -53,6 +55,16 @@ impl JsonLdContext {
     }
 }
 
+impl Drop for JsonLdContext {
+    fn drop(&mut self) {
+        // Each null in a context that is not propagated adds a previous context, we avoid to recurse on them
+        let mut previous_context = self.previous_context.take();
+        while let Some(mut context) = previous_context.and_then(Arc::into_inner) {
+            previous_context = context.previous_context.take();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct JsonLdTermDefinition {
     // In the fields, None is unset Some(None) is set to null
@@ -74,8 +86,20 @@ pub struct JsonLdContextProcessor {
     pub processing_mode: JsonLdProcessingMode,
     pub lenient: bool, // Custom option to ignore invalid base IRIs
     pub max_context_recursion: usize,
+    pub max_nesting: usize,
+    /// Number of term definitions being created, each of them being required by the previous one
+    pub open_term_definitions: AtomicUsize,
     pub remote_context_cache: Arc<Mutex<HashMap<String, (Option<Iri<String>>, JsonNode)>>>,
     pub load_document_callback: Option<Arc<LoadDocumentCallback>>,
+}
+
+/// Counts a term definition as being created until it gets dropped.
+struct OpenTermDefinition<'a>(&'a AtomicUsize);
+
+impl Drop for OpenTermDefinition<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Used to pass various options to the LoadDocumentCallback.
@@ -446,7 +470,10 @@ impl JsonLdContextProcessor {
                 }
             }
             let mut defined = HashMap::new();
-            for term in context.keys() {
+            // The order must not change between two runs: it decides how many definitions are open at the same time
+            let mut terms = context.keys().collect::<Vec<_>>();
+            terms.sort_unstable();
+            for term in terms {
                 self.create_term_definition(
                     &mut result,
                     &context,
@@ -492,6 +519,17 @@ impl JsonLdContextProcessor {
             errors.push(JsonLdSyntaxError::msg_and_code(
                 "@context terms must not be the empty strings",
                 JsonLdErrorCode::InvalidTermDefinition,
+            ));
+            return;
+        }
+        let open_term_definitions = self.open_term_definitions.fetch_add(1, Ordering::Relaxed);
+        let _open_term_definition = OpenTermDefinition(&self.open_term_definitions);
+        if open_term_definitions >= MAX_OPEN_TERM_DEFINITIONS {
+            errors.push(JsonLdSyntaxError::msg_and_code(
+                format!(
+                    "This processor only allows {MAX_OPEN_TERM_DEFINITIONS} term definitions that depend on each other, threshold exceeded on {term}"
+                ),
+                JsonLdErrorCode::ContextOverflow,
             ));
             return;
         }
@@ -1422,7 +1460,8 @@ impl JsonLdContextProcessor {
                 ));
             }
         };
-        let parsed_document = match json_slice_to_node(&context_document.document) {
+        let parsed_document = match json_slice_to_node(&context_document.document, self.max_nesting)
+        {
             Ok(d) => d,
             Err(e) => {
                 return Err(JsonLdSyntaxError::msg_and_code(
@@ -1487,12 +1526,13 @@ pub fn is_keyword(value: &str) -> bool {
     )
 }
 
-fn json_slice_to_node(data: &[u8]) -> Result<JsonNode, JsonSyntaxError> {
+fn json_slice_to_node(data: &[u8], max_nesting: usize) -> Result<JsonNode, JsonLdSyntaxError> {
     let mut parser = SliceJsonParser::new(data);
+    let mut nesting = JsonNesting::new(max_nesting);
     json_node_from_events(std::iter::from_fn(|| match parser.parse_next() {
         Ok(JsonEvent::Eof) => None,
-        Ok(event) => Some(Ok(event)),
-        Err(e) => Some(Err(e)),
+        Ok(event) => Some(nesting.check(&event).map(|()| event)),
+        Err(e) => Some(Err(e.into())),
     }))
 }
 
@@ -1503,8 +1543,8 @@ enum BuildingObjectOrArrayNode {
 }
 
 pub fn json_node_from_events<'a>(
-    events: impl IntoIterator<Item = Result<JsonEvent<'a>, JsonSyntaxError>>,
-) -> Result<JsonNode, JsonSyntaxError> {
+    events: impl IntoIterator<Item = Result<JsonEvent<'a>, JsonLdSyntaxError>>,
+) -> Result<JsonNode, JsonLdSyntaxError> {
     let mut stack = Vec::new();
     for event in events {
         if let Some(result) = match event? {

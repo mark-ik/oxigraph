@@ -8,6 +8,7 @@ mod context;
 mod error;
 mod expansion;
 mod from_rdf;
+mod nesting;
 mod profile;
 mod to_rdf;
 
@@ -22,3 +23,5 @@ pub use to_rdf::TokioAsyncReaderJsonLdParser;
 pub use to_rdf::{JsonLdParser, JsonLdPrefixesIter, ReaderJsonLdParser, SliceJsonLdParser};
 
 const MAX_CONTEXT_RECURSION: usize = 8;
+const DEFAULT_MAX_NESTING: usize = 128;
+const MAX_OPEN_TERM_DEFINITIONS: usize = 64;
