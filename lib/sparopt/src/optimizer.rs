@@ -977,11 +977,14 @@ pub fn is_correct_in_for_loop(
                 && all_used_variables(inner, |v| {
                     is_unbound_in_entry(v) || variables.contains(v) && !inner_types.get(v).undef
                 })
-                && aggregates.iter().all(|(_, aggregate)| match aggregate {
-                    AggregateExpression::CountSolutions { .. } => true,
-                    AggregateExpression::FunctionCall { expr, .. } => {
-                        is_expression_correct_in_for_loop(expr, &inner_types, entry_types)
-                    }
+                && aggregates.iter().all(|(variable, aggregate)| {
+                    is_unbound_in_entry(variable)
+                        && match aggregate {
+                            AggregateExpression::CountSolutions { .. } => true,
+                            AggregateExpression::FunctionCall { expr, .. } => {
+                                is_expression_correct_in_for_loop(expr, &inner_types, entry_types)
+                            }
+                        }
                 })
         }
     }

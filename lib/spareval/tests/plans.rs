@@ -2,18 +2,23 @@
 #![cfg(test)]
 #![cfg(feature = "sep-0006")]
 
-use oxrdf::{Dataset, GraphName, Literal, NamedNode, Quad, Term};
+use oxiri::Iri;
+use oxrdf::{Dataset, GraphName, Literal, NamedNode, Quad, Term, Variable};
+use sparesults::QuerySolution;
 use spareval::{
-    InternalQuad, QuadsEstimate, QueryEvaluator, QueryResults, QueryableDataset, TermsEstimate,
+    InternalQuad, QuadsEstimate, QueryEvaluator, QueryResults, QuerySolutionIter, QueryableDataset,
+    ServiceHandler, TermsEstimate,
 };
 use spargebra::SparqlParser;
+use spargebra::algebra::GraphPattern;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash};
-use std::iter::repeat_with;
+use std::iter::{once, repeat_with};
 use std::panic::catch_unwind;
+use std::sync::Arc;
 
-const QUERIES: [&str; 40] = [
+const QUERIES: [&str; 43] = [
     // Joins
     "?a :p0 ?b . ?b :p1 ?c . ?c :p2 ?d",
     "?a :p0 ?b . ?b :p1 ?c . ?c :p2 ?a . ?a ?p :n1",
@@ -52,6 +57,9 @@ const QUERIES: [&str; 40] = [
     "?a :p0 ?b { SELECT ?b ?c { ?b :p1 ?c } ORDER BY ?b ?c LIMIT 2 }",
     "?a :p0 ?b { SELECT ?b { ?b :p1 ?a . ?a ?p ?c } }",
     "{ SELECT ?a (MAX(?b) AS ?m) { ?a :p0 ?b } GROUP BY ?a } ?a :p0 ?m . ?m ?p ?c",
+    "{ SELECT ?a ?c { ?a :p0 ?b } GROUP BY ?a VALUES ?c { 1 2 } }",
+    "?d :p1 ?a { SELECT ?a ?c (COUNT(?b) AS ?n) { ?a ?p ?b } GROUP BY ?a VALUES (?a ?c) { (:n0 1) (UNDEF 2) } }",
+    "GRAPH :n1 { { SELECT ?a ?c { ?a ?p ?b } GROUP BY ?a VALUES ?c { :n1 :n2 } } ?c ?q ?d }",
     // Several of them
     "GRAPH ?a { OPTIONAL { :n0 :p2 ?c . ?a :p1 ?b } ?c :p0* ?e } OPTIONAL { ?d ?a ?e . ?d :p1 1 . ?c :p1 0 }",
     "{ OPTIONAL { :n3 :p1 ?b . ?b :p1 ?e } ?d :p0|:p1 ?d } ?e ?c 0 . { ?e ?b 2 } UNION { OPTIONAL { :n3 :p0 ?c } }",
@@ -223,4 +231,46 @@ fn estimates_do_not_change_the_solutions() {
         }
     }
     assert!(not_empty > 30, "Only {not_empty} queries have solutions");
+}
+
+/// Answers ?a = :n0 and ?a = :n1
+struct TwoNodes;
+
+impl ServiceHandler for TwoNodes {
+    type Error = Infallible;
+
+    fn handle(
+        &self,
+        _: &GraphPattern,
+        _: Option<&Iri<String>>,
+    ) -> Result<QuerySolutionIter<'static>, Infallible> {
+        let variables = Arc::from([Variable::new_unchecked("a")]);
+        Ok(QuerySolutionIter::new(
+            Arc::clone(&variables),
+            ["http://example.com/n0", "http://example.com/n1"].map(|node| {
+                Ok(QuerySolution::from((
+                    Arc::clone(&variables),
+                    vec![Some(NamedNode::new_unchecked(node).into())],
+                )))
+            }),
+        ))
+    }
+}
+
+#[test]
+fn a_service_keeps_the_graph() {
+    let node = |name| NamedNode::new_unchecked(format!("http://example.com/{name}"));
+    let quad = Quad::new(node("n0"), node("p0"), node("n2"), node("g"));
+    let dataset = once(quad).collect::<Dataset>();
+    let evaluator = || QueryEvaluator::new().with_service_handler(node("s"), TwoNodes);
+    for query in [
+        "GRAPH :g { SERVICE :s { ?a ?p ?b } FILTER(EXISTS { ?a :p0 ?c }) }",
+        "GRAPH :g { SERVICE :s { ?a ?p ?b } OPTIONAL { ?a :p0 ?c } FILTER(BOUND(?c)) }",
+        "GRAPH :g { SERVICE :s { ?a ?p ?b } LATERAL { ?a :p0 ?c } }",
+    ] {
+        for evaluator in [evaluator(), evaluator().without_optimizations()] {
+            let dataset = WithEstimates(&dataset, Estimates::Exact);
+            assert_eq!(solutions(&evaluator, query, dataset).len(), 1, "{query}");
+        }
+    }
 }

@@ -404,10 +404,6 @@ impl<T> InternalTuple<T> {
         }
     }
 
-    pub fn capacity(&self) -> usize {
-        self.inner.capacity()
-    }
-
     pub fn contains(&self, index: usize) -> bool {
         self.inner.get(index).is_some_and(Option::is_some)
     }
@@ -1640,7 +1636,6 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     .collect::<Vec<_>>();
                 let dataset = self.dataset.clone();
                 Rc::new(move |from| {
-                    let tuple_size = from.capacity();
                     let key_variables = Rc::clone(&key_variables);
                     let mut accumulators_for_group = FxHashMap::<
                         Vec<Option<D::InternalTerm>>,
@@ -1653,7 +1648,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                             accumulator_builders.iter().map(|c| c()).collect::<Vec<_>>(),
                         );
                     }
-                    for result in child(from) {
+                    for result in child(from.clone()) {
                         let tuple = match result {
                             Ok(tuple) => tuple,
                             Err(error) => return Box::new(once(Err(error))),
@@ -1678,7 +1673,8 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                         accumulators_for_group
                             .into_iter()
                             .map(move |(key, accumulators)| {
-                                let mut result = InternalTuple::with_capacity(tuple_size);
+                                // The variables and the graph of the outer part of a for loop are kept
+                                let mut result = from.clone();
                                 for (variable, value) in key_variables.iter().zip(key) {
                                     if let Some(value) = value {
                                         result.set(*variable, value);
@@ -1723,7 +1719,8 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     ) {
                         Ok(result) => Box::new(result.filter_map(move |binding| {
                             binding
-                                .map(|binding| binding.combine_with(&from))
+                                // In this order it keeps the graph
+                                .map(|binding| from.combine_with(&binding))
                                 .transpose()
                         })),
                         Err(e) => {
