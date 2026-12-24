@@ -872,6 +872,11 @@ fn duration_parts(input: &str) -> Result<(DurationParts, &str), ParseDurationErr
             input = &left[1..];
         }
     }
+    if state == AFTER_T {
+        return Err(ParseDurationError::msg(
+            "The time separator 'T' must be followed by a time",
+        ));
+    }
 
     Ok((
         DurationParts {
@@ -987,6 +992,12 @@ mod tests {
     fn from_str() -> Result<(), ParseDurationError> {
         let min = Duration::new(i64::MIN, Decimal::MIN)?;
         let max = Duration::new(i64::MAX, Decimal::MAX)?;
+
+        for without_time in ["PT", "P1YT", "P1Y2M3DT", "-P1DT"] {
+            Duration::from_str(without_time).unwrap_err();
+            YearMonthDuration::from_str(without_time).unwrap_err();
+            DayTimeDuration::from_str(without_time).unwrap_err();
+        }
 
         assert_eq!(YearMonthDuration::from_str("P1Y")?.to_string(), "P1Y");
         assert_eq!(Duration::from_str("P1Y")?.to_string(), "P1Y");
