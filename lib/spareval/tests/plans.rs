@@ -18,7 +18,7 @@ use std::iter::{once, repeat_with};
 use std::panic::catch_unwind;
 use std::sync::Arc;
 
-const QUERIES: [&str; 43] = [
+const QUERIES: [&str; 44] = [
     // Joins
     "?a :p0 ?b . ?b :p1 ?c . ?c :p2 ?d",
     "?a :p0 ?b . ?b :p1 ?c . ?c :p2 ?a . ?a ?p :n1",
@@ -60,6 +60,7 @@ const QUERIES: [&str; 43] = [
     "{ SELECT ?a ?c { ?a :p0 ?b } GROUP BY ?a VALUES ?c { 1 2 } }",
     "?d :p1 ?a { SELECT ?a ?c (COUNT(?b) AS ?n) { ?a ?p ?b } GROUP BY ?a VALUES (?a ?c) { (:n0 1) (UNDEF 2) } }",
     "GRAPH :n1 { { SELECT ?a ?c { ?a ?p ?b } GROUP BY ?a VALUES ?c { :n1 :n2 } } ?c ?q ?d }",
+    "OPTIONAL { ?a :p0 ?b } { SELECT ?a { ?c :p1 ?d } GROUP BY ?d VALUES (?a ?d) { (1 UNDEF) } }",
     // Several of them
     "GRAPH ?a { OPTIONAL { :n0 :p2 ?c . ?a :p1 ?b } ?c :p0* ?e } OPTIONAL { ?d ?a ?e . ?d :p1 1 . ?c :p1 0 }",
     "{ OPTIONAL { :n3 :p1 ?b . ?b :p1 ?e } ?d :p0|:p1 ?d } ?e ?c 0 . { ?e ?b 2 } UNION { OPTIONAL { :n3 :p0 ?c } }",

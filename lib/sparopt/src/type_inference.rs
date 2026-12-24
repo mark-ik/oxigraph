@@ -95,10 +95,13 @@ pub fn infer_graph_pattern_types(
             variables,
             aggregates,
         } => {
-            let mut types = infer_graph_pattern_types(inner, types).restricted_to(variables);
+            let mut group_types =
+                infer_graph_pattern_types(inner, types.clone()).restricted_to(variables);
             for (v, _) in aggregates {
-                types.set(v, VariableType::ANY); // TODO: guess from aggregate
+                group_types.set(v, VariableType::ANY); // TODO: guess from aggregate
             }
+            // The input bindings are kept
+            types.intersect_with(group_types);
             types
         }
         GraphPattern::Values {
