@@ -275,3 +275,22 @@ fn a_service_keeps_the_graph() {
         }
     }
 }
+
+#[test]
+fn a_service_does_not_know_the_outer_variables() {
+    let node = |name| NamedNode::new_unchecked(format!("http://example.com/{name}"));
+    let quad = Quad::new(node("n2"), node("p0"), node("n1"), GraphName::DefaultGraph);
+    let dataset = once(quad).collect::<Dataset>();
+    let evaluator = || QueryEvaluator::new().with_service_handler(node("s"), TwoNodes);
+    // There, ?b has no value, so ?c has none
+    for query in [
+        "?b :p0 ?a SERVICE :s { ?a ?p ?q BIND(?b AS ?c) } OPTIONAL { ?b :p0 ?c } FILTER(?c = :n1)",
+        "?b :p0 ?a LATERAL { SERVICE :s { ?a ?p ?q BIND(?b AS ?c) } } FILTER(!BOUND(?c))",
+        "?b :p0 ?c SERVICE SILENT :unknown { ?a ?p ?q } FILTER(!BOUND(?a))",
+    ] {
+        for evaluator in [evaluator(), evaluator().without_optimizations()] {
+            let dataset = WithEstimates(&dataset, Estimates::Exact);
+            assert_eq!(solutions(&evaluator, query, dataset).len(), 1, "{query}");
+        }
+    }
+}

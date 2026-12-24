@@ -132,14 +132,15 @@ pub fn infer_graph_pattern_types(
             inner,
             silent,
         } => {
-            let parent_types = types.clone();
-            let mut types = infer_graph_pattern_types(inner, types);
+            // The remote endpoint does not know the input
+            let mut service_types = infer_graph_pattern_types(inner, types.restricted_to(&[]));
             if *silent {
                 // On failure, single empty solution
-                types.union_with(parent_types);
+                service_types.set_all_undef();
             } else if let NamedNodePattern::Variable(v) = name {
-                types.intersect_variable_with(v, VariableType::NAMED_NODE)
+                service_types.intersect_variable_with(v, VariableType::NAMED_NODE);
             }
+            types.intersect_with(service_types);
             types
         }
     }
