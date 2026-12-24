@@ -45,6 +45,9 @@ pub enum QueryEvaluationError {
     InvalidStorageTripleTerm,
     #[error("The SPARQL operation has been cancelled")]
     Cancelled,
+    /// The evaluation needs more than the limit set by [`QueryEvaluator::with_memory_limit`](crate::QueryEvaluator::with_memory_limit)
+    #[error("The SPARQL operation needs more memory than allowed")]
+    MemoryLimit,
     #[doc(hidden)]
     #[error(transparent)]
     Unexpected(Box<dyn Error + Send + Sync>),
@@ -66,7 +69,7 @@ impl QueryEvaluationError {
             | QueryEvaluationError::Unexpected(_) => true,
             #[cfg(feature = "sparql-12")]
             QueryEvaluationError::InvalidStorageTripleTerm => true,
-            QueryEvaluationError::Cancelled => false,
+            QueryEvaluationError::Cancelled | QueryEvaluationError::MemoryLimit => false,
         }
     }
 }

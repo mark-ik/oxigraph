@@ -4,13 +4,17 @@
 #![doc(html_favicon_url = "https://raw.githubusercontent.com/oxigraph/oxigraph/main/logo.svg")]
 #![doc(html_logo_url = "https://raw.githubusercontent.com/oxigraph/oxigraph/main/logo.svg")]
 
+mod aggregate;
 mod bnode_scope;
 mod dataset;
 mod error;
 mod eval;
 mod expression;
+mod limits;
 mod model;
+mod rows;
 mod service;
+mod sort;
 mod update;
 
 use crate::bnode_scope::scope_blank_node_labels;
@@ -23,6 +27,7 @@ use crate::eval::{EvalNodeWithStats, SimpleEvaluator, Timer};
 use crate::expression::{
     CustomFunctionRegistry, ExpressionEvaluatorContext, build_expression_evaluator,
 };
+use crate::limits::Limits;
 pub use crate::model::{QueryResults, QuerySolution, QuerySolutionIter, QueryTripleIter};
 use crate::service::ServiceHandlerRegistry;
 pub use crate::service::{DefaultServiceHandler, ServiceHandler};
@@ -75,6 +80,7 @@ pub struct QueryEvaluator {
     without_optimizations: bool,
     run_stats: bool,
     cancellation_token: Option<CancellationToken>,
+    memory_limit: Option<usize>,
 }
 
 impl QueryEvaluator {
@@ -375,6 +381,35 @@ impl QueryEvaluator {
         self
     }
 
+    /// Sets how many bytes the evaluation can use for the solutions that it has to keep, for example to join them.
+    ///
+    /// If it needs more, it ends with [`QueryEvaluationError::MemoryLimit`].
+    /// This also counts the text of the terms that it keeps to sort or to aggregate them,
+    /// but not what the dataset allocates.
+    ///
+    /// ```
+    /// use oxrdf::Dataset;
+    /// use spareval::{QueryEvaluationError, QueryEvaluator, QueryResults};
+    /// use spargebra::SparqlParser;
+    ///
+    /// let query = SparqlParser::new().parse_query("SELECT DISTINCT ?v WHERE { VALUES ?v { 1 2 } }")?;
+    /// let evaluator = QueryEvaluator::new().with_memory_limit(1);
+    /// if let QueryResults::Solutions(mut solutions) =
+    ///     evaluator.prepare(&query).execute(&Dataset::new())?
+    /// {
+    ///     assert!(matches!(
+    ///         solutions.next().unwrap(),
+    ///         Err(QueryEvaluationError::MemoryLimit)
+    ///     ));
+    /// }
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    #[must_use]
+    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
+        self.memory_limit = Some(bytes);
+        self
+    }
+
     // Internal helper: evaluates a SPARQL expression to an ExpressionTerm against an empty dataset
     fn eval_expression_term_with_substitutions<'a>(
         &self,
@@ -579,7 +614,10 @@ impl QueryEvaluator {
             Rc::new(self.service_handler.clone()),
             Rc::new(self.custom_functions.clone()),
             Rc::new(self.custom_aggregate_functions.clone()),
-            self.cancellation_token.clone().unwrap_or_default(),
+            Limits::new(
+                self.cancellation_token.clone().unwrap_or_default(),
+                self.memory_limit,
+            ),
             dataset_spec,
             self.run_stats,
             explain,

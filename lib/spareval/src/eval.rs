@@ -1,15 +1,19 @@
+use crate::aggregate::{
+    Accumulator, AggregateBuilder, accumulate, count, count_solutions, sample, text_size,
+};
 #[cfg(feature = "sparql-12")]
 use crate::dataset::ExpressionTriple;
-use crate::dataset::{
-    ExpressionTerm, InternalQuad, InternalTriple, QueryableDataset, hash_deduplicate,
-};
+use crate::dataset::{ExpressionTerm, InternalQuad, InternalTriple, QueryableDataset};
 use crate::error::QueryEvaluationError;
 use crate::expression::{
     CustomFunctionRegistry, ExpressionEvaluator, ExpressionEvaluatorContext, NumericBinaryOperands,
     build_expression_evaluator, try_build_internal_expression_evaluator,
 };
+use crate::limits::Limits;
 use crate::model::{QuerySolutionIter, QueryTripleIter};
+use crate::rows::{JoinCandidates, JoinTable, RowSet};
 use crate::service::ServiceHandlerRegistry;
+use crate::sort::{Sorter, write_sort_key};
 use crate::{
     AggregateFunctionAccumulator, CustomAggregateFunctionRegistry, QueryDatasetSpecification,
 };
@@ -22,7 +26,7 @@ use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedNodeRef, Term, Triple
 use oxsdatatypes::{DateTime, DayTimeDuration, Decimal, Double, Float, Integer};
 #[cfg(feature = "sep-0002")]
 use oxsdatatypes::{Duration, YearMonthDuration};
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::FxHashSet;
 use spargebra::algebra::{AggregateFunction, PropertyPathExpression};
 #[cfg(feature = "sparql-12")]
 use spargebra::term::GroundTriple;
@@ -54,7 +58,7 @@ type InternalTupleEvaluator<'a, T> =
 struct EvalDataset<'a, D: QueryableDataset<'a>> {
     dataset: Rc<D>,
     specification: EncodedDatasetSpec<D::InternalTerm>,
-    cancellation_token: CancellationToken,
+    limits: Limits,
     /// Error raised inside of an expression by EXISTS, because expressions can't return errors
     expression_error: Rc<RefCell<Option<QueryEvaluationError>>>,
     _lifetime: PhantomData<&'a ()>,
@@ -64,7 +68,7 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
     fn new(
         dataset: D,
         specification: QueryDatasetSpecification,
-        cancellation_token: CancellationToken,
+        limits: Limits,
     ) -> Result<Self, QueryEvaluationError> {
         let specification = EncodedDatasetSpec {
             default: specification
@@ -101,7 +105,7 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
         Ok(Self {
             dataset: Rc::new(dataset),
             specification,
-            cancellation_token,
+            limits,
             expression_error: Rc::default(),
             _lifetime: PhantomData,
         })
@@ -115,11 +119,11 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
         graph_name: Option<Option<&D::InternalTerm>>,
     ) -> impl Iterator<Item = Result<InternalQuad<D::InternalTerm>, QueryEvaluationError>> + use<'a, D>
     {
-        let cancellation_token = self.cancellation_token.clone();
+        let limits = self.limits.clone();
         self.dataset
             .internal_quads_for_pattern(subject, predicate, object, graph_name)
             .map(move |r| {
-                cancellation_token.ensure_alive()?;
+                limits.ensure_alive()?;
                 r.map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))
             })
     }
@@ -132,11 +136,11 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
         graph_names: Option<&[Option<D::InternalTerm>]>,
     ) -> impl Iterator<Item = Result<InternalTriple<D::InternalTerm>, QueryEvaluationError>> + use<'a, D>
     {
-        let cancellation_token = self.cancellation_token.clone();
+        let limits = self.limits.clone();
         self.dataset
             .internal_triples_for_pattern(subject, predicate, object, graph_names)
             .map(move |r| {
-                cancellation_token.ensure_alive()?;
+                limits.ensure_alive()?;
                 r.map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))
             })
     }
@@ -150,7 +154,7 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
     ) -> Box<dyn Iterator<Item = Result<InternalQuad<D::InternalTerm>, QueryEvaluationError>> + 'a>
     {
         // The lookup might not return any quad, so checking the cancellation on each returned quad is not enough
-        if let Err(error) = self.cancellation_token.ensure_alive() {
+        if let Err(error) = self.limits.ensure_alive() {
             return Box::new(once(Err(error)));
         }
         if let Some(graph_name) = graph_name {
@@ -244,9 +248,9 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
                     .into_iter(),
             )
         } else {
-            let cancellation_token = self.cancellation_token.clone();
+            let limits = self.limits.clone();
             Box::new(self.dataset.internal_named_graphs().map(move |r| {
-                cancellation_token.ensure_alive()?;
+                limits.ensure_alive()?;
                 r.map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))
             }))
         }
@@ -377,7 +381,7 @@ impl<'a, D: QueryableDataset<'a>> Clone for EvalDataset<'a, D> {
         Self {
             dataset: Rc::clone(&self.dataset),
             specification: self.specification.clone(),
-            cancellation_token: self.cancellation_token.clone(),
+            limits: self.limits.clone(),
             expression_error: Rc::clone(&self.expression_error),
             _lifetime: self._lifetime,
         }
@@ -411,6 +415,14 @@ impl<T> InternalTuple<T> {
     pub fn get(&self, index: usize) -> Option<&T> {
         self.inner.get(index).unwrap_or(&None).as_ref()
     }
+
+    pub fn values(&self) -> &[Option<T>] {
+        &self.inner
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.iter().all(Option::is_none)
+    }
 }
 
 impl<T: Clone> InternalTuple<T> {
@@ -428,43 +440,29 @@ impl<T: Clone> InternalTuple<T> {
 
 impl<T: Clone + Eq> InternalTuple<T> {
     pub fn combine_with(&self, other: &Self) -> Option<Self> {
-        if self.inner.len() < other.inner.len() {
-            let mut result = other.inner.clone();
-            for (key, self_value) in self.inner.iter().enumerate() {
-                if let Some(self_value) = self_value {
-                    match &other.inner[key] {
-                        Some(other_value) => {
-                            if self_value != other_value {
-                                return None;
-                            }
-                        }
-                        None => result[key] = Some(self_value.clone()),
-                    }
-                }
-            }
-            Some(Self {
-                inner: result,
-                graph_name: self.graph_name.clone(),
-            })
-        } else {
-            let mut result = self.inner.clone();
-            for (key, other_value) in other.inner.iter().enumerate() {
-                if let Some(other_value) = other_value {
-                    match &self.inner[key] {
-                        Some(self_value) => {
-                            if self_value != other_value {
-                                return None;
-                            }
-                        }
-                        None => result[key] = Some(other_value.clone()),
-                    }
-                }
-            }
-            Some(Self {
-                inner: result,
-                graph_name: self.graph_name.clone(),
-            })
+        self.combine_with_values(&other.inner)
+    }
+
+    pub fn combine_with_values(&self, other: &[Option<T>]) -> Option<Self> {
+        // A join might look at a lot of incompatible tuples, so there is no allocation before we know
+        if !are_compatible(&self.inner, other) {
+            return None;
         }
+        let (longer, shorter) = if self.inner.len() < other.len() {
+            (other, self.inner.as_slice())
+        } else {
+            (self.inner.as_slice(), other)
+        };
+        let mut inner = longer.to_vec();
+        for (value, other_value) in inner.iter_mut().zip(shorter) {
+            if value.is_none() {
+                value.clone_from(other_value);
+            }
+        }
+        Some(Self {
+            inner,
+            graph_name: self.graph_name.clone(),
+        })
     }
 }
 
@@ -495,6 +493,17 @@ impl<T> IntoIterator for InternalTuple<T> {
 type InternalTuplesIterator<'a, T> =
     Box<dyn Iterator<Item = Result<InternalTuple<T>, QueryEvaluationError>> + 'a>;
 
+/// Returns the error at once and frees what was kept when the iterator is dropped,
+/// because that takes tens of milliseconds for millions of solutions
+fn error_before_drop<'a, T: 'a>(
+    error: QueryEvaluationError,
+    kept: impl Sized + 'a,
+) -> InternalTuplesIterator<'a, T> {
+    Box::new(once(Err(error)).inspect(move |_| {
+        let _: &_ = &kept;
+    }))
+}
+
 pub struct SimpleEvaluator<'a, D: QueryableDataset<'a>> {
     dataset: EvalDataset<'a, D>,
     base_iri: Option<Arc<Iri<String>>>,
@@ -513,13 +522,13 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         service_handler: Rc<ServiceHandlerRegistry>,
         custom_functions: Rc<CustomFunctionRegistry>,
         custom_aggregate_functions: Rc<CustomAggregateFunctionRegistry>,
-        cancellation_token: CancellationToken,
+        limits: Limits,
         dataset_spec: QueryDatasetSpecification,
         run_stats: bool,
         explain: bool,
     ) -> Result<Self, QueryEvaluationError> {
         Ok(Self {
-            dataset: EvalDataset::new(dataset, dataset_spec, cancellation_token)?,
+            dataset: EvalDataset::new(dataset, dataset_spec, limits)?,
             base_iri,
             now: DateTime::now(),
             service_handler,
@@ -637,7 +646,11 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     )?,
                 })
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let template_cells = match template.iter().map(|t| self.template_cells(t)).collect() {
+            Ok(template_cells) => template_cells,
+            Err(e) => return (Err(e), stats),
+        };
         let from = match encode_initial_bindings(&self.dataset, &variables, substitutions) {
             Ok(from) => from,
             Err(e) => return (Err(e), stats),
@@ -646,12 +659,43 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             Ok(QueryTripleIter::new(ConstructIterator {
                 eval: self.clone(),
                 iter: self.with_expression_errors(eval(from)),
+                template_cells,
                 template,
                 buffered_results: Vec::default(),
-                already_emitted_results: FxHashSet::default(),
+                already_emitted_results: RowSet::new(&self.dataset.limits),
                 bnodes: Vec::default(),
             })),
             stats,
+        )
+    }
+
+    /// The parts of the template, or `None` if it gives another triple for each solution
+    fn template_cells(
+        &self,
+        template: &TripleTemplate,
+    ) -> Result<Option<[TemplateCell<D::InternalTerm>; 3]>, QueryEvaluationError> {
+        let cell = |value: &TripleTemplateValue| {
+            Ok::<_, QueryEvaluationError>(match value {
+                TripleTemplateValue::Constant(term) => {
+                    Some(TemplateCell::Constant(self.encode_term(term.clone())?))
+                }
+                TripleTemplateValue::Variable(variable) => Some(TemplateCell::Variable(*variable)),
+                // We allocate new blank nodes for each solution
+                TripleTemplateValue::BlankNode(_) => None,
+                #[cfg(feature = "sparql-12")]
+                TripleTemplateValue::Triple(_) => None,
+            })
+        };
+        Ok(
+            if let (Some(subject), Some(predicate), Some(object)) = (
+                cell(&template.subject)?,
+                cell(&template.predicate)?,
+                cell(&template.object)?,
+            ) {
+                Some([subject, predicate, object])
+            } else {
+                None
+            },
         )
     }
 
@@ -707,9 +751,26 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         Result<InternalTupleEvaluator<'a, D::InternalTerm>, QueryEvaluationError>,
         Rc<EvalNodeWithStats>,
     ) {
+        self.first_solutions_evaluator(pattern, encoded_variables, None)
+    }
+
+    /// If only the first solutions are needed `needed` is their number
+    fn first_solutions_evaluator(
+        &self,
+        pattern: &GraphPattern,
+        encoded_variables: &mut Vec<Variable>,
+        needed: Option<usize>,
+    ) -> (
+        Result<InternalTupleEvaluator<'a, D::InternalTerm>, QueryEvaluationError>,
+        Rc<EvalNodeWithStats>,
+    ) {
         let mut stat_children = Vec::new();
-        let evaluator =
-            self.build_graph_pattern_evaluator(pattern, encoded_variables, &mut stat_children);
+        let evaluator = self.build_graph_pattern_evaluator(
+            pattern,
+            encoded_variables,
+            &mut stat_children,
+            needed,
+        );
         let stats = Rc::new(EvalNodeWithStats {
             // Formatting recurses per IN item, so only when explaining.
             label: if self.explain {
@@ -751,6 +812,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         pattern: &GraphPattern,
         encoded_variables: &mut Vec<Variable>,
         stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
+        needed: Option<usize>,
     ) -> Result<InternalTupleEvaluator<'a, D::InternalTerm>, QueryEvaluationError> {
         Ok(match pattern {
             GraphPattern::Values {
@@ -1147,70 +1209,44 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
 
                 match algorithm {
                     JoinAlgorithm::HashBuildLeftProbeRight { keys } => {
+                        // Without keys it is a cartesian product
                         let build = left;
                         let probe = right;
-                        if keys.is_empty() {
-                            // Cartesian product
-                            let cancellation_token = self.dataset.cancellation_token.clone();
-                            Rc::new(move |from| {
-                                let built_values =
-                                    build(from.clone()).collect::<Result<Vec<_>, _>>();
-                                if built_values.as_ref().is_err_and(|e| !e.can_be_silent()) {
-                                    // We return non-silent errors proactively to abort execution
-                                    return Box::new(built_values.err().into_iter().map(Err));
-                                }
-                                if built_values.as_ref().is_ok_and(Vec::is_empty) {
-                                    // We don't bother to execute the other side
-                                    return Box::new(empty());
-                                }
-                                let mut probe_iter = probe(from).peekable();
-                                if probe_iter.peek().is_none() {
-                                    // We know it's empty and can discard errors
-                                    return Box::new(empty());
-                                }
-                                match built_values {
-                                    Ok(built_values) => Box::new(CartesianProductJoinIterator {
-                                        probe_iter,
-                                        probe_tuple: None,
-                                        built: built_values,
-                                        built_offset: 0,
-                                        cancellation_token: cancellation_token.clone(),
-                                    }),
-                                    Err(error) => Box::new(once(Err(error))),
-                                }
+                        let keys = keys
+                            .iter()
+                            .map(|v| encode_variable(encoded_variables, v))
+                            .collect::<Vec<_>>();
+                        let limits = self.dataset.limits.clone();
+                        Rc::new(move |from| {
+                            let mut solutions = build(from.clone());
+                            let mut built = JoinTable::new(&keys, &limits);
+                            let error = match built.fill(&mut solutions) {
+                                Ok(()) => None,
+                                Err(error) if error.can_be_silent() => Some(error),
+                                // We return non-silent errors proactively to abort execution
+                                Err(error) => return error_before_drop(error, (built, solutions)),
+                            };
+                            drop(solutions);
+                            if error.is_none() && built.is_empty() {
+                                // We don't bother to execute the other side
+                                return Box::new(empty());
+                            }
+                            let mut probe_iter = probe(from).peekable();
+                            if probe_iter.peek().is_none() {
+                                // We know it's empty and can discard errors
+                                return Box::new(empty());
+                            }
+                            if let Some(error) = error {
+                                return Box::new(once(Err(error)));
+                            }
+                            Box::new(HashJoinIterator {
+                                probe_iter,
+                                probe_tuple: None,
+                                built,
+                                candidates: JoinCandidates::default(),
+                                limits: limits.clone(),
                             })
-                        } else {
-                            // Real hash join
-                            let keys = keys
-                                .iter()
-                                .map(|v| encode_variable(encoded_variables, v))
-                                .collect::<Vec<_>>();
-                            Rc::new(move |from| {
-                                let mut built_values = InternalTupleSet::new(keys.clone());
-                                let error = built_values.extend(build(from.clone())).err();
-                                if error.as_ref().is_some_and(|e| !e.can_be_silent()) {
-                                    // We return non-silent errors proactively to abort execution
-                                    return Box::new(error.into_iter().map(Err));
-                                }
-                                if built_values.is_empty() && error.is_none() {
-                                    // We don't bother to execute the other side
-                                    return Box::new(empty());
-                                }
-                                let mut probe_iter = probe(from).peekable();
-                                if probe_iter.peek().is_none() {
-                                    // We know it's empty and can discard errors
-                                    return Box::new(empty());
-                                }
-                                if let Some(error) = error {
-                                    return Box::new(once(Err(error)));
-                                }
-                                Box::new(HashJoinIterator {
-                                    probe_iter,
-                                    built: built_values,
-                                    buffered_results: Vec::new(),
-                                })
-                            })
-                        }
+                        })
                     }
                 }
             }
@@ -1235,14 +1271,14 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                             self.graph_pattern_evaluator(&right, encoded_variables);
                         stat_children.push(right_stats);
                         let right = right?;
-                        let cancellation_token = self.dataset.cancellation_token.clone();
+                        let limits = self.dataset.limits.clone();
                         return Ok(Rc::new(move |from| {
                             Box::new(ForLoopLeftJoinIterator {
                                 right_evaluator: Rc::clone(&right),
                                 left_iter: left(from.clone()),
                                 current_right: Box::new(empty()),
                                 left_tuple_to_yield: None,
-                                cancellation_token: cancellation_token.clone(),
+                                limits: limits.clone(),
                             })
                         }));
                     }
@@ -1250,14 +1286,14 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 let (right, right_stats) = self.graph_pattern_evaluator(right, encoded_variables);
                 stat_children.push(right_stats);
                 let right = right?;
-                let cancellation_token = self.dataset.cancellation_token.clone();
+                let limits = self.dataset.limits.clone();
                 Rc::new(move |from| {
                     let right = Rc::clone(&right);
-                    let cancellation_token = cancellation_token.clone();
+                    let limits = limits.clone();
                     Box::new(left(from.clone()).flat_map(move |t| {
                         match t.and_then(|t| {
                             // The right side might not read any quad
-                            cancellation_token.ensure_alive()?;
+                            limits.ensure_alive()?;
                             Ok(t)
                         }) {
                             Ok(t) => right(t),
@@ -1280,56 +1316,41 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
 
                 match algorithm {
                     MinusAlgorithm::HashBuildRightProbeLeft { keys } => {
-                        if keys.is_empty() {
-                            Rc::new(move |from| {
-                                let right = match right(from.clone()).collect::<Result<Vec<_>, _>>()
-                                {
-                                    Ok(right) => right,
-                                    Err(error) => return Box::new(once(Err(error))),
-                                };
-                                if right.is_empty() {
-                                    return left(from);
-                                }
-                                Box::new(left(from).filter(move |left_tuple| {
-                                    if let Ok(left_tuple) = left_tuple {
-                                        !right.iter().any(|right_tuple| {
-                                            are_compatible_and_not_disjointed(
-                                                left_tuple,
-                                                right_tuple,
-                                            )
-                                        })
-                                    } else {
-                                        true
+                        let keys = keys
+                            .iter()
+                            .map(|v| encode_variable(encoded_variables, v))
+                            .collect::<Vec<_>>();
+                        let limits = self.dataset.limits.clone();
+                        Rc::new(move |from| {
+                            let mut solutions = right(from.clone());
+                            let mut right = JoinTable::new(&keys, &limits);
+                            if let Err(error) = right.fill(&mut solutions) {
+                                return error_before_drop(error, (right, solutions));
+                            }
+                            drop(solutions);
+                            if right.is_empty() {
+                                return left(from);
+                            }
+                            let limits = limits.clone();
+                            Box::new(left(from).filter_map(move |left_tuple| {
+                                let is_removed = left_tuple.as_ref().map_or(Ok(false), |tuple| {
+                                    let mut candidates = right.candidates(tuple)?;
+                                    while let Some(values) = right.next(&mut candidates) {
+                                        limits.ensure_alive()?;
+                                        if are_compatible_and_not_disjointed(tuple.values(), values)
+                                        {
+                                            return Ok(true);
+                                        }
                                     }
-                                }))
-                            })
-                        } else {
-                            let keys = keys
-                                .iter()
-                                .map(|v| encode_variable(encoded_variables, v))
-                                .collect::<Vec<_>>();
-                            Rc::new(move |from| {
-                                let mut right_values = InternalTupleSet::new(keys.clone());
-                                if let Err(error) = right_values.extend(right(from.clone())) {
-                                    return Box::new(once(Err(error)));
+                                    Ok(false)
+                                });
+                                match is_removed {
+                                    Ok(true) => None,
+                                    Ok(false) => Some(left_tuple),
+                                    Err(error) => Some(Err(error)),
                                 }
-                                if right_values.is_empty() {
-                                    return left(from);
-                                }
-                                Box::new(left(from).filter(move |left_tuple| {
-                                    if let Ok(left_tuple) = left_tuple {
-                                        !right_values.get(left_tuple).iter().any(|right_tuple| {
-                                            are_compatible_and_not_disjointed(
-                                                left_tuple,
-                                                right_tuple,
-                                            )
-                                        })
-                                    } else {
-                                        true
-                                    }
-                                }))
-                            })
-                        }
+                            }))
+                        })
                     }
                 }
             }
@@ -1358,19 +1379,25 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                             .iter()
                             .map(|v| encode_variable(encoded_variables, v))
                             .collect::<Vec<_>>();
+                        let limits = self.dataset.limits.clone();
                         Rc::new(move |from| {
-                            let mut right_values = InternalTupleSet::new(keys.clone());
-                            if let Err(error) = right_values.extend(right(from.clone())) {
-                                return Box::new(once(Err(error)));
+                            let mut solutions = right(from.clone());
+                            let mut right = JoinTable::new(&keys, &limits);
+                            if let Err(error) = right.fill(&mut solutions) {
+                                return error_before_drop(error, (right, solutions));
                             }
-                            if right_values.is_empty() {
+                            drop(solutions);
+                            if right.is_empty() {
                                 return left(from);
                             }
                             Box::new(HashLeftJoinIterator {
                                 left_iter: left(from),
-                                right: right_values,
-                                buffered_results: Vec::new(),
+                                left_tuple: None,
+                                right,
+                                candidates: JoinCandidates::default(),
+                                is_joined: false,
                                 expression: Rc::clone(&expression),
+                                limits: limits.clone(),
                             })
                         })
                     }
@@ -1489,44 +1516,62 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                         })
                     })
                     .collect::<Result<Vec<_>, QueryEvaluationError>>()?;
+                let limits = self.dataset.limits.clone();
                 Rc::new(move |from| {
-                    let mut tuples_and_sort_keys = match child(from)
-                        .map(|tuple| {
-                            let tuple = tuple?;
-                            let sort_key = by
-                                .iter()
-                                .map(|comp| match comp {
-                                    ComparatorFunction::Asc(expression)
-                                    | ComparatorFunction::Desc(expression) => expression(&tuple),
-                                })
-                                .collect::<Vec<_>>();
-                            Ok((tuple, sort_key))
-                        })
-                        .collect::<Result<Vec<_>, QueryEvaluationError>>()
-                    {
-                        Ok(values) => values,
-                        Err(error) => return Box::new(once(Err(error))),
-                    };
-                    tuples_and_sort_keys.sort_unstable_by(|(_, a), (_, b)| {
-                        for (comp, (a, b)) in by.iter().zip(a.iter().zip(b)) {
-                            let ordering = cmp_terms(a.as_ref(), b.as_ref());
-                            if ordering != Ordering::Equal {
-                                return match comp {
-                                    ComparatorFunction::Asc(_) => ordering,
-                                    ComparatorFunction::Desc(_) => ordering.reverse(),
-                                };
+                    // A projection might drop solutions that conflict with the already bound variables
+                    let needed = needed.filter(|_| from.is_empty());
+                    let graph_name = from.graph_name.clone();
+                    let mut sorter = Sorter::new(needed, &limits);
+                    let mut solutions = child(from);
+                    let collected = solutions.try_for_each(|tuple| {
+                        let tuple = tuple?;
+                        sorter.push(tuple.values(), |key| {
+                            for comp in &by {
+                                let start = key.len();
+                                match comp {
+                                    ComparatorFunction::Asc(expression) => {
+                                        write_sort_key(expression(&tuple).as_ref(), key);
+                                    }
+                                    ComparatorFunction::Desc(expression) => {
+                                        write_sort_key(expression(&tuple).as_ref(), key);
+                                        for byte in &mut key[start..] {
+                                            *byte = !*byte;
+                                        }
+                                    }
+                                }
                             }
-                        }
-                        Ordering::Equal
+                        })
                     });
-                    Box::new(tuples_and_sort_keys.into_iter().map(|(tuple, _)| Ok(tuple)))
+                    if let Err(error) = collected {
+                        return error_before_drop(error, (sorter, solutions));
+                    }
+                    drop(solutions);
+                    Box::new(sorter.finish().map(move |values| {
+                        Ok(InternalTuple {
+                            inner: values?,
+                            graph_name: graph_name.clone(),
+                        })
+                    }))
                 })
             }
             GraphPattern::Distinct { inner } => {
                 let (child, child_stats) = self.graph_pattern_evaluator(inner, encoded_variables);
                 stat_children.push(child_stats);
                 let child = child?;
-                Rc::new(move |from| Box::new(hash_deduplicate(child(from))))
+                let limits = self.dataset.limits.clone();
+                Rc::new(move |from| {
+                    let mut already_seen = RowSet::new(&limits);
+                    Box::new(child(from).filter_map(move |tuple| {
+                        let is_new = tuple.as_ref().map_or(Ok(true), |tuple| {
+                            Ok(already_seen.insert(0, tuple.values())?.1)
+                        });
+                        match is_new {
+                            Ok(true) => Some(tuple),
+                            Ok(false) => None,
+                            Err(error) => Some(Err(error)),
+                        }
+                    }))
+                })
             }
             GraphPattern::Reduced { inner } => {
                 let (child, child_stats) = self.graph_pattern_evaluator(inner, encoded_variables);
@@ -1544,7 +1589,9 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 start,
                 length,
             } => {
-                let (child, child_stats) = self.graph_pattern_evaluator(inner, encoded_variables);
+                let needed = length.and_then(|length| start.checked_add(length));
+                let (child, child_stats) =
+                    self.first_solutions_evaluator(inner, encoded_variables, needed);
                 stat_children.push(child_stats);
                 let mut child = child?;
                 #[expect(clippy::shadow_same)]
@@ -1570,7 +1617,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             GraphPattern::Project { inner, variables } => {
                 let mut inner_encoded_variables = variables.clone();
                 let (child, child_stats) =
-                    self.graph_pattern_evaluator(inner, &mut inner_encoded_variables);
+                    self.first_solutions_evaluator(inner, &mut inner_encoded_variables, needed);
                 stat_children.push(child_stats);
                 let child = child?;
                 let mapping = variables
@@ -1624,75 +1671,80 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     .iter()
                     .map(|k| encode_variable(encoded_variables, k))
                     .collect::<Rc<[_]>>();
-                let accumulator_builders = aggregates
+                let aggregate_builders = aggregates
                     .iter()
                     .map(|(_, aggregate)| {
-                        self.accumulator_builder(aggregate, encoded_variables, stat_children)
+                        self.aggregate_builder(aggregate, encoded_variables, stat_children)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let accumulator_variables = aggregates
+                let aggregate_variables = aggregates
                     .iter()
                     .map(|(variable, _)| encode_variable(encoded_variables, variable))
-                    .collect::<Vec<_>>();
+                    .collect::<Rc<[_]>>();
                 let dataset = self.dataset.clone();
                 Rc::new(move |from| {
-                    let key_variables = Rc::clone(&key_variables);
-                    let mut accumulators_for_group = FxHashMap::<
-                        Vec<Option<D::InternalTerm>>,
-                        Vec<AccumulatorWrapper<'_, D::InternalTerm>>,
-                    >::default();
-                    if key_variables.is_empty() {
-                        // There is always a single group if there is no GROUP BY
-                        accumulators_for_group.insert(
-                            Vec::new(),
-                            accumulator_builders.iter().map(|c| c()).collect::<Vec<_>>(),
-                        );
-                    }
-                    for result in child(from.clone()) {
-                        let tuple = match result {
-                            Ok(tuple) => tuple,
-                            Err(error) => return Box::new(once(Err(error))),
-                        };
-                        // TODO avoid copy for key?
-                        let key = key_variables
-                            .iter()
-                            .map(|v| tuple.get(*v).cloned())
-                            .collect();
-
-                        let key_accumulators =
-                            accumulators_for_group.entry(key).or_insert_with(|| {
-                                accumulator_builders.iter().map(|c| c()).collect::<Vec<_>>()
-                            });
-                        for accumulator in key_accumulators {
-                            accumulator.accumulate(&tuple);
+                    let limits = &dataset.limits;
+                    let mut groups = RowSet::new(limits);
+                    let mut aggregates = aggregate_builders
+                        .iter()
+                        .map(|builder| builder(limits))
+                        .collect::<Vec<_>>();
+                    let mut find_group = |tuple: &InternalTuple<_>, key: &mut Vec<_>| {
+                        key.clear();
+                        key.extend(key_variables.iter().map(|v| tuple.get(*v).cloned()));
+                        groups.insert(0, key)
+                    };
+                    let mut key = Vec::with_capacity(key_variables.len());
+                    let mut solutions = child(from.clone());
+                    let grouped = (|| {
+                        if key_variables.is_empty() {
+                            // There is always a single group if there is no GROUP BY
+                            find_group(&from, &mut key)?;
+                            for aggregate in &mut aggregates {
+                                aggregate.add_group()?;
+                            }
                         }
+                        for tuple in &mut solutions {
+                            let tuple = tuple?;
+                            let (group, is_new) = if key_variables.is_empty() {
+                                (0, false)
+                            } else {
+                                find_group(&tuple, &mut key)?
+                            };
+                            for aggregate in &mut aggregates {
+                                if is_new {
+                                    aggregate.add_group()?;
+                                }
+                                aggregate.accumulate(group, &tuple)?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = grouped {
+                        return error_before_drop(error, (groups, aggregates, solutions));
                     }
-                    let accumulator_variables = accumulator_variables.clone();
+                    drop(solutions);
+                    let key_variables = Rc::clone(&key_variables);
+                    let aggregate_variables = Rc::clone(&aggregate_variables);
                     let dataset = dataset.clone();
-                    Box::new(
-                        accumulators_for_group
-                            .into_iter()
-                            .map(move |(key, accumulators)| {
-                                // The variables and the graph of the outer part of a for loop are kept
-                                let mut result = from.clone();
-                                for (variable, value) in key_variables.iter().zip(key) {
-                                    if let Some(value) = value {
-                                        result.set(*variable, value);
-                                    }
-                                }
-                                for (accumulator, variable) in
-                                    accumulators.into_iter().zip(&accumulator_variables)
-                                {
-                                    if let Some(value) = accumulator.finish() {
-                                        result.set(
-                                            *variable,
-                                            dataset.internalize_expression_term(value)?,
-                                        );
-                                    }
-                                }
-                                Ok(result)
-                            }),
-                    )
+                    Box::new((0..groups.len()).map(move |group| {
+                        dataset.limits.ensure_alive()?;
+                        // The variables and the graph of the outer part of a for loop are kept
+                        let mut result = from.clone();
+                        for (variable, value) in key_variables.iter().zip(groups.get(group)) {
+                            if let Some(value) = value {
+                                result.set(*variable, value.clone());
+                            }
+                        }
+                        for (aggregate, variable) in
+                            aggregates.iter_mut().zip(&*aggregate_variables)
+                        {
+                            if let Some(value) = aggregate.finish(group) {
+                                result.set(*variable, dataset.internalize_expression_term(value)?);
+                            }
+                        }
+                        Ok(result)
+                    }))
                 })
             }
             GraphPattern::Service {
@@ -1760,183 +1812,55 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         Ok(encode_bindings(self.dataset.clone(), variables, iter))
     }
 
-    fn accumulator_builder(
+    fn aggregate_builder(
         &self,
         expression: &AggregateExpression,
         encoded_variables: &mut Vec<Variable>,
         stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
-    ) -> Result<Box<dyn Fn() -> AccumulatorWrapper<'a, D::InternalTerm> + 'a>, QueryEvaluationError>
-    {
-        Ok(match expression {
+    ) -> Result<AggregateBuilder<'a, D::InternalTerm>, QueryEvaluationError> {
+        let (name, distinct, expr) = match expression {
             AggregateExpression::CountSolutions { distinct } => {
-                if *distinct {
-                    Box::new(move || AccumulatorWrapper::CountDistinctTuple {
-                        count: 0,
-                        seen: FxHashSet::default(),
-                    })
-                } else {
-                    Box::new(move || AccumulatorWrapper::CountTuple { count: 0 })
-                }
+                return Ok(count_solutions(*distinct));
             }
             AggregateExpression::FunctionCall {
                 name,
                 distinct,
                 expr,
-            } => match name {
-                AggregateFunction::Count => {
-                    if let Some(evaluator) =
-                        self.internal_expression_evaluator(expr, encoded_variables, stat_children)?
-                    {
-                        return Ok(if *distinct {
-                            Box::new(move || AccumulatorWrapper::CountDistinctInternal {
-                                evaluator: Rc::clone(&evaluator),
-                                seen: FxHashSet::default(),
-                                count: 0,
-                            })
-                        } else {
-                            Box::new(move || AccumulatorWrapper::CountInternal {
-                                evaluator: Rc::clone(&evaluator),
-                                count: 0,
-                            })
-                        });
-                    }
-                    let evaluator =
-                        self.expression_evaluator(expr, encoded_variables, stat_children)?;
-                    if *distinct {
-                        Box::new(move || AccumulatorWrapper::CountDistinctExpression {
-                            evaluator: Rc::clone(&evaluator),
-                            seen: FxHashSet::default(),
-                            count: 0,
-                        })
-                    } else {
-                        Box::new(move || AccumulatorWrapper::CountExpression {
-                            evaluator: Rc::clone(&evaluator),
-                            count: 0,
-                        })
-                    }
-                }
-                AggregateFunction::Sum => {
-                    let evaluator =
-                        self.expression_evaluator(expr, encoded_variables, stat_children)?;
-                    if *distinct {
-                        Box::new(move || AccumulatorWrapper::DistinctExpression {
-                            evaluator: Rc::clone(&evaluator),
-                            seen: FxHashSet::default(),
-                            accumulator: Some(Box::new(SumAccumulator::default())),
-                        })
-                    } else {
-                        Box::new(move || AccumulatorWrapper::Expression {
-                            evaluator: Rc::clone(&evaluator),
-                            accumulator: Some(Box::new(SumAccumulator::default())),
-                        })
-                    }
-                }
-                AggregateFunction::Min => {
-                    let evaluator =
-                        self.expression_evaluator(expr, encoded_variables, stat_children)?;
-                    if *distinct {
-                        Box::new(move || AccumulatorWrapper::DistinctExpression {
-                            evaluator: Rc::clone(&evaluator),
-                            seen: FxHashSet::default(),
-                            accumulator: Some(Box::new(MinAccumulator::default())),
-                        })
-                    } else {
-                        Box::new(move || AccumulatorWrapper::Expression {
-                            evaluator: Rc::clone(&evaluator),
-                            accumulator: Some(Box::new(MinAccumulator::default())),
-                        })
-                    }
-                }
-                AggregateFunction::Max => {
-                    let evaluator =
-                        self.expression_evaluator(expr, encoded_variables, stat_children)?;
-                    if *distinct {
-                        Box::new(move || AccumulatorWrapper::DistinctExpression {
-                            evaluator: Rc::clone(&evaluator),
-                            seen: FxHashSet::default(),
-                            accumulator: Some(Box::new(MaxAccumulator::default())),
-                        })
-                    } else {
-                        Box::new(move || AccumulatorWrapper::Expression {
-                            evaluator: Rc::clone(&evaluator),
-                            accumulator: Some(Box::new(MaxAccumulator::default())),
-                        })
-                    }
-                }
-                AggregateFunction::Avg => {
-                    let evaluator =
-                        self.expression_evaluator(expr, encoded_variables, stat_children)?;
-                    if *distinct {
-                        Box::new(move || AccumulatorWrapper::DistinctExpression {
-                            evaluator: Rc::clone(&evaluator),
-                            seen: FxHashSet::default(),
-                            accumulator: Some(Box::new(AvgAccumulator::default())),
-                        })
-                    } else {
-                        Box::new(move || AccumulatorWrapper::Expression {
-                            evaluator: Rc::clone(&evaluator),
-                            accumulator: Some(Box::new(AvgAccumulator::default())),
-                        })
-                    }
-                }
-                AggregateFunction::Sample => {
-                    let evaluator =
-                        self.expression_evaluator(expr, encoded_variables, stat_children)?;
-                    Box::new(move || AccumulatorWrapper::Sample {
-                        evaluator: Rc::clone(&evaluator),
-                        value: None,
-                    })
-                }
-                AggregateFunction::GroupConcat { separator } => {
-                    let separator = Rc::from(separator.as_deref().unwrap_or(" "));
-                    let evaluator =
-                        self.expression_evaluator(expr, encoded_variables, stat_children)?;
-                    if *distinct {
-                        Box::new(move || AccumulatorWrapper::DistinctExpression {
-                            evaluator: Rc::clone(&evaluator),
-                            seen: FxHashSet::default(),
-                            accumulator: Some(Box::new(GroupConcatAccumulator::new(Rc::clone(
-                                &separator,
-                            )))),
-                        })
-                    } else {
-                        Box::new(move || AccumulatorWrapper::Expression {
-                            evaluator: Rc::clone(&evaluator),
-                            accumulator: Some(Box::new(GroupConcatAccumulator::new(Rc::clone(
-                                &separator,
-                            )))),
-                        })
-                    }
-                }
-                AggregateFunction::Custom(function_name) => {
-                    let Some(function) = self.custom_aggregate_functions.get(function_name) else {
-                        return Err(QueryEvaluationError::UnsupportedCustomFunction(
-                            function_name.clone(),
-                        ));
-                    };
-                    let evaluator =
-                        self.expression_evaluator(expr, encoded_variables, stat_children)?;
-                    let function = Arc::clone(function);
-                    if *distinct {
-                        Box::new(move || AccumulatorWrapper::DistinctExpression {
-                            evaluator: Rc::clone(&evaluator),
-                            seen: FxHashSet::default(),
-                            accumulator: Some(Box::new(CustomAccumulator(function()))),
-                        })
-                    } else {
-                        Box::new(move || AccumulatorWrapper::Expression {
-                            evaluator: Rc::clone(&evaluator),
-                            accumulator: Some(Box::new(CustomAccumulator(function()))),
-                        })
-                    }
-                }
-            },
+            } => (name, *distinct, expr),
+        };
+        if *name == AggregateFunction::Count {
+            if let Some(evaluator) =
+                self.internal_expression_evaluator(expr, encoded_variables, stat_children)?
+            {
+                return Ok(count(evaluator, |_| 0, distinct));
+            }
+        }
+        let evaluator = self.expression_evaluator(expr, encoded_variables, stat_children)?;
+        Ok(match name {
+            AggregateFunction::Count => count(evaluator, text_size, distinct),
+            AggregateFunction::Sum => accumulate(evaluator, distinct, SumAccumulator::default),
+            AggregateFunction::Min => accumulate(evaluator, distinct, MinAccumulator::default),
+            AggregateFunction::Max => accumulate(evaluator, distinct, MaxAccumulator::default),
+            AggregateFunction::Avg => accumulate(evaluator, distinct, AvgAccumulator::default),
+            AggregateFunction::Sample => sample(evaluator),
+            AggregateFunction::GroupConcat { separator } => {
+                let separator = Rc::<str>::from(separator.as_deref().unwrap_or(" "));
+                accumulate(evaluator, distinct, move || {
+                    GroupConcatAccumulator::new(Rc::clone(&separator))
+                })
+            }
+            AggregateFunction::Custom(function_name) => {
+                let Some(function) = self.custom_aggregate_functions.get(function_name) else {
+                    return Err(QueryEvaluationError::UnsupportedCustomFunction(
+                        function_name.clone(),
+                    ));
+                };
+                let function = Arc::clone(function);
+                accumulate(evaluator, distinct, move || CustomAccumulator(function()))
+            }
         })
     }
 
-    /// Evaluates an expression and returns an internal term
-    ///
-    /// Returns None if building such expression implies to convert back to an internal term at the end.
     #[expect(clippy::type_complexity)]
     fn internal_expression_evaluator(
         &self,
@@ -2295,161 +2219,6 @@ fn put_variable_value<T: Clone>(
     false
 }
 
-enum AccumulatorWrapper<'a, T> {
-    CountTuple {
-        count: u64,
-    },
-    CountDistinctTuple {
-        seen: FxHashSet<InternalTuple<T>>,
-        count: u64,
-    },
-    CountInternal {
-        evaluator: Rc<dyn Fn(&InternalTuple<T>) -> Option<T> + 'a>,
-        count: u64,
-    },
-    CountDistinctInternal {
-        seen: FxHashSet<T>,
-        evaluator: Rc<dyn Fn(&InternalTuple<T>) -> Option<T> + 'a>,
-        count: u64,
-    },
-    CountExpression {
-        evaluator: Rc<dyn Fn(&InternalTuple<T>) -> Option<ExpressionTerm> + 'a>,
-        count: u64,
-    },
-    CountDistinctExpression {
-        seen: FxHashSet<ExpressionTerm>,
-        evaluator: Rc<dyn Fn(&InternalTuple<T>) -> Option<ExpressionTerm> + 'a>,
-        count: u64,
-    },
-    Sample {
-        // TODO: add internal variant
-        evaluator: Rc<dyn Fn(&InternalTuple<T>) -> Option<ExpressionTerm> + 'a>,
-        value: Option<ExpressionTerm>,
-    },
-    Expression {
-        evaluator: Rc<dyn Fn(&InternalTuple<T>) -> Option<ExpressionTerm> + 'a>,
-        accumulator: Option<Box<dyn Accumulator>>,
-    },
-    DistinctExpression {
-        seen: FxHashSet<ExpressionTerm>,
-        evaluator: Rc<dyn Fn(&InternalTuple<T>) -> Option<ExpressionTerm> + 'a>,
-        accumulator: Option<Box<dyn Accumulator>>,
-    },
-}
-
-impl<T: Clone + Eq + Hash> AccumulatorWrapper<'_, T> {
-    fn accumulate(&mut self, tuple: &InternalTuple<T>) {
-        match self {
-            Self::CountTuple { count } => {
-                *count += 1;
-            }
-            Self::CountDistinctTuple { seen, count } => {
-                if seen.insert(tuple.clone()) {
-                    *count += 1;
-                }
-            }
-            Self::CountInternal { evaluator, count } => {
-                if evaluator(tuple).is_some() {
-                    *count += 1;
-                }
-            }
-            Self::CountDistinctInternal {
-                seen,
-                evaluator,
-                count,
-            } => {
-                let Some(value) = evaluator(tuple) else {
-                    return;
-                };
-                if seen.insert(value) {
-                    *count += 1;
-                }
-            }
-            Self::CountExpression { evaluator, count } => {
-                if evaluator(tuple).is_some() {
-                    *count += 1;
-                }
-            }
-            Self::CountDistinctExpression {
-                seen,
-                evaluator,
-                count,
-            } => {
-                let Some(value) = evaluator(tuple) else {
-                    return;
-                };
-                if seen.insert(value) {
-                    *count += 1;
-                }
-            }
-            Self::Sample { evaluator, value } => {
-                if value.is_some() {
-                    return; // We already got a value
-                }
-                *value = evaluator(tuple);
-            }
-            Self::Expression {
-                evaluator,
-                accumulator,
-            } => {
-                if accumulator.is_none() {
-                    return; // Already failed
-                }
-                let Some(value) = evaluator(tuple) else {
-                    *accumulator = None;
-                    return;
-                };
-                let Some(accumulator) = accumulator else {
-                    return;
-                };
-                accumulator.accumulate(value);
-            }
-            Self::DistinctExpression {
-                seen,
-                evaluator,
-                accumulator,
-            } => {
-                if accumulator.is_none() {
-                    return; // Already failed
-                }
-                let Some(value) = evaluator(tuple) else {
-                    *accumulator = None;
-                    return;
-                };
-                let Some(accumulator) = accumulator else {
-                    return;
-                };
-                if seen.insert(value.clone()) {
-                    accumulator.accumulate(value);
-                }
-            }
-        }
-    }
-
-    fn finish(self) -> Option<ExpressionTerm> {
-        match self {
-            Self::CountTuple { count, .. }
-            | Self::CountDistinctTuple { count, .. }
-            | Self::CountInternal { count, .. }
-            | Self::CountDistinctInternal { count, .. }
-            | Self::CountExpression { count, .. }
-            | Self::CountDistinctExpression { count, .. } => Some(ExpressionTerm::IntegerLiteral(
-                i64::try_from(count).ok()?.into(),
-            )),
-            Self::Sample { value, .. } => value,
-            Self::Expression { accumulator, .. } | Self::DistinctExpression { accumulator, .. } => {
-                accumulator?.finish()
-            }
-        }
-    }
-}
-
-trait Accumulator {
-    fn accumulate(&mut self, element: ExpressionTerm);
-
-    fn finish(&mut self) -> Option<ExpressionTerm>;
-}
-
 struct SumAccumulator {
     sum: Option<ExpressionTerm>,
 }
@@ -2548,7 +2317,11 @@ impl Accumulator for MinAccumulator {
     }
 
     fn finish(&mut self) -> Option<ExpressionTerm> {
-        self.min.clone()?
+        self.min.take()?
+    }
+
+    fn text_size(&self) -> usize {
+        self.min.iter().flatten().map(text_size).sum()
     }
 }
 
@@ -2570,7 +2343,11 @@ impl Accumulator for MaxAccumulator {
     }
 
     fn finish(&mut self) -> Option<ExpressionTerm> {
-        self.max.clone()?
+        self.max.take()?
+    }
+
+    fn text_size(&self) -> usize {
+        self.max.iter().flatten().map(text_size).sum()
     }
 }
 
@@ -2611,6 +2388,10 @@ impl Accumulator for GroupConcatAccumulator {
         self.concat
             .take()
             .map(|result| build_plain_literal(result, None))
+    }
+
+    fn text_size(&self) -> usize {
+        self.concat.as_ref().map_or(0, String::capacity)
     }
 }
 
@@ -2656,7 +2437,7 @@ fn slice_key<T: Eq>(slice: &[T], element: &T) -> Option<usize> {
 /// Comparison for ordering
 ///
 /// Must be a super order of the one used for the <= operator
-fn cmp_terms(a: Option<&ExpressionTerm>, b: Option<&ExpressionTerm>) -> Ordering {
+pub fn cmp_terms(a: Option<&ExpressionTerm>, b: Option<&ExpressionTerm>) -> Ordering {
     match (a, b) {
         (Some(a), Some(b)) => match a {
             ExpressionTerm::BlankNode(a) => match b {
@@ -2689,7 +2470,7 @@ fn cmp_terms(a: Option<&ExpressionTerm>, b: Option<&ExpressionTerm>) -> Ordering
 // Each literal belongs to a fixed group. Comparing by value within a group and
 // by group between them keeps the order transitive.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum LiteralSortKey<'a> {
+pub enum LiteralSortKey<'a> {
     Numeric(NumericSortKey),
     Calendar(NamedNodeRef<'static>, i128, bool),
     #[cfg(feature = "sep-0002")]
@@ -2703,7 +2484,7 @@ enum LiteralSortKey<'a> {
 }
 
 impl<'a> LiteralSortKey<'a> {
-    fn new(term: &'a ExpressionTerm) -> Self {
+    pub fn new(term: &'a ExpressionTerm) -> Self {
         match term {
             ExpressionTerm::IntegerLiteral(value) => {
                 Self::Numeric(NumericSortKey::Decimal((*value).into()))
@@ -2816,7 +2597,7 @@ impl<'a> LiteralSortKey<'a> {
     }
 }
 
-enum NumericSortKey {
+pub enum NumericSortKey {
     Decimal(Decimal),
     Double(Double),
 }
@@ -2851,7 +2632,7 @@ impl PartialEq for NumericSortKey {
 
 impl Eq for NumericSortKey {}
 
-fn cmp_decimal_and_double(decimal: Decimal, double: Double) -> Ordering {
+pub fn cmp_decimal_and_double(decimal: Decimal, double: Double) -> Ordering {
     // Decimal encodes a signed integer in units of 10^-18.
     const DECIMAL_SCALE: u128 = 1_000_000_000_000_000_000;
 
@@ -3098,20 +2879,15 @@ fn put_pattern_value<'a, D: QueryableDataset<'a>>(
     })
 }
 
-pub fn are_compatible_and_not_disjointed<T: Clone + Eq>(
-    a: &InternalTuple<T>,
-    b: &InternalTuple<T>,
-) -> bool {
-    let mut found_intersection = false;
-    for (a_value, b_value) in a.iter().zip(b.iter()) {
-        if let (Some(a_value), Some(b_value)) = (a_value, b_value) {
-            if a_value != b_value {
-                return false;
-            }
-            found_intersection = true;
-        }
-    }
-    found_intersection
+fn are_compatible<T: Eq>(a: &[Option<T>], b: &[Option<T>]) -> bool {
+    a.iter().zip(b).all(|(a, b)| match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    })
+}
+
+fn are_compatible_and_not_disjointed<T: Eq>(a: &[Option<T>], b: &[Option<T>]) -> bool {
+    are_compatible(a, b) && a.iter().zip(b).any(|(a, b)| a.is_some() && b.is_some())
 }
 
 pub enum PropertyPath<T> {
@@ -3165,6 +2941,7 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                     true
                 } else {
                     look_in_transitive_closure(
+                        &self.dataset.limits,
                         self.eval_from(p, start, graph_name),
                         move |e| self.eval_from(p, &e, graph_name),
                         end,
@@ -3172,6 +2949,7 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                 }
             }
             PropertyPath::OneOrMore(p) => look_in_transitive_closure(
+                &self.dataset.limits,
                 self.eval_from(p, start, graph_name),
                 move |e| self.eval_from(p, &e, graph_name),
                 end,
@@ -3225,7 +3003,8 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                         }),
                 )
             }
-            PropertyPath::Alternative(a, b) => Box::new(hash_deduplicate(
+            PropertyPath::Alternative(a, b) => Box::new(deduplicate(
+                &self.dataset.limits,
                 self.eval_from(a, start, graph_name)
                     .chain(self.eval_from(b, start, graph_name)),
             )),
@@ -3233,7 +3012,7 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                 let eval = self.clone();
                 let p = Rc::clone(p);
                 let graph_name2 = graph_name.cloned();
-                transitive_closure(Some(Ok(start.clone())), move |e| {
+                transitive_closure(&self.dataset.limits, Some(Ok(start.clone())), move |e| {
                     eval.eval_from(&p, &e, graph_name2.as_ref())
                 })
             }
@@ -3241,17 +3020,21 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                 let eval = self.clone();
                 let p = Rc::clone(p);
                 let graph_name2 = graph_name.cloned();
-                transitive_closure(self.eval_from(&p, start, graph_name), move |e| {
-                    eval.eval_from(&p, &e, graph_name2.as_ref())
-                })
+                transitive_closure(
+                    &self.dataset.limits,
+                    self.eval_from(&p, start, graph_name),
+                    move |e| eval.eval_from(&p, &e, graph_name2.as_ref()),
+                )
             }
-            PropertyPath::ZeroOrOne(p) => Box::new(hash_deduplicate(
+            PropertyPath::ZeroOrOne(p) => Box::new(deduplicate(
+                &self.dataset.limits,
                 once(Ok(start.clone())).chain(self.eval_from(p, start, graph_name)),
             )),
             PropertyPath::NegatedPropertySet(ps) => {
                 let ps = Rc::clone(ps);
                 // There is a single solution even if there are multiple matching predicates
-                Box::new(hash_deduplicate(
+                Box::new(deduplicate(
+                    &self.dataset.limits,
                     self.dataset
                         .internal_quads_for_pattern(Some(start), None, None, Some(graph_name))
                         .filter_map(move |t| match t {
@@ -3291,7 +3074,8 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                         .flat_map_ok(move |middle| eval.eval_to(&a, &middle, graph_name2.as_ref())),
                 )
             }
-            PropertyPath::Alternative(a, b) => Box::new(hash_deduplicate(
+            PropertyPath::Alternative(a, b) => Box::new(deduplicate(
+                &self.dataset.limits,
                 self.eval_to(a, end, graph_name)
                     .chain(self.eval_to(b, end, graph_name)),
             )),
@@ -3299,7 +3083,7 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                 let eval = self.clone();
                 let p = Rc::clone(p);
                 let graph_name2 = graph_name.cloned();
-                transitive_closure(Some(Ok(end.clone())), move |e| {
+                transitive_closure(&self.dataset.limits, Some(Ok(end.clone())), move |e| {
                     eval.eval_to(&p, &e, graph_name2.as_ref())
                 })
             }
@@ -3307,17 +3091,21 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                 let eval = self.clone();
                 let p = Rc::clone(p);
                 let graph_name2 = graph_name.cloned();
-                transitive_closure(self.eval_to(&p, end, graph_name), move |e| {
-                    eval.eval_to(&p, &e, graph_name2.as_ref())
-                })
+                transitive_closure(
+                    &self.dataset.limits,
+                    self.eval_to(&p, end, graph_name),
+                    move |e| eval.eval_to(&p, &e, graph_name2.as_ref()),
+                )
             }
-            PropertyPath::ZeroOrOne(p) => Box::new(hash_deduplicate(
+            PropertyPath::ZeroOrOne(p) => Box::new(deduplicate(
+                &self.dataset.limits,
                 once(Ok(end.clone())).chain(self.eval_to(p, end, graph_name)),
             )),
             PropertyPath::NegatedPropertySet(ps) => {
                 let ps = Rc::clone(ps);
                 // There is a single solution even if there are multiple matching predicates
-                Box::new(hash_deduplicate(
+                Box::new(deduplicate(
+                    &self.dataset.limits,
                     self.dataset
                         .internal_quads_for_pattern(None, None, Some(end), Some(graph_name))
                         .filter_map(move |t| match t {
@@ -3367,7 +3155,8 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                         }),
                 )
             }
-            PropertyPath::Alternative(a, b) => Box::new(hash_deduplicate(
+            PropertyPath::Alternative(a, b) => Box::new(deduplicate(
+                &self.dataset.limits,
                 self.eval_open(a, graph_name)
                     .chain(self.eval_open(b, graph_name)),
             )),
@@ -3376,6 +3165,7 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                 let p = Rc::clone(p);
                 let graph_name2 = graph_name.cloned();
                 transitive_closure(
+                    &self.dataset.limits,
                     self.get_subject_or_object_identity_pairs(graph_name),
                     move |(start, middle)| {
                         eval.eval_from(&p, &middle, graph_name2.as_ref())
@@ -3387,19 +3177,25 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                 let eval = self.clone();
                 let p = Rc::clone(p);
                 let graph_name2 = graph_name.cloned();
-                transitive_closure(self.eval_open(&p, graph_name), move |(start, middle)| {
-                    eval.eval_from(&p, &middle, graph_name2.as_ref())
-                        .map(move |end| Ok((start.clone(), end?)))
-                })
+                transitive_closure(
+                    &self.dataset.limits,
+                    self.eval_open(&p, graph_name),
+                    move |(start, middle)| {
+                        eval.eval_from(&p, &middle, graph_name2.as_ref())
+                            .map(move |end| Ok((start.clone(), end?)))
+                    },
+                )
             }
-            PropertyPath::ZeroOrOne(p) => Box::new(hash_deduplicate(
+            PropertyPath::ZeroOrOne(p) => Box::new(deduplicate(
+                &self.dataset.limits,
                 self.get_subject_or_object_identity_pairs(graph_name)
                     .chain(self.eval_open(p, graph_name)),
             )),
             PropertyPath::NegatedPropertySet(ps) => {
                 let ps = Rc::clone(ps);
                 // There is a single solution even if there are multiple matching predicates
-                Box::new(hash_deduplicate(
+                Box::new(deduplicate(
+                    &self.dataset.limits,
                     self.dataset
                         .internal_quads_for_pattern(None, None, None, Some(graph_name))
                         .filter_map(move |t| match t {
@@ -3441,52 +3237,12 @@ impl<'a, D: QueryableDataset<'a>> Clone for PathEvaluator<'a, D> {
     }
 }
 
-struct CartesianProductJoinIterator<'a, T> {
-    probe_iter: Peekable<InternalTuplesIterator<'a, T>>,
-    probe_tuple: Option<InternalTuple<T>>,
-    built: Vec<InternalTuple<T>>,
-    built_offset: usize,
-    cancellation_token: CancellationToken,
-}
-
-impl<T: Clone + Eq> Iterator for CartesianProductJoinIterator<'_, T> {
-    type Item = Result<InternalTuple<T>, QueryEvaluationError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            while let (Some(probe_tuple), Some(built_tuple)) =
-                (&self.probe_tuple, self.built.get(self.built_offset))
-            {
-                self.built_offset += 1;
-                // This loop might produce a lot of tuples without calling any other operator, so we check the cancellation here
-                if let Err(error) = self.cancellation_token.ensure_alive() {
-                    return Some(Err(error));
-                }
-                if let Some(result_tuple) = probe_tuple.combine_with(built_tuple) {
-                    return Some(Ok(result_tuple));
-                }
-            }
-            self.probe_tuple = match self.probe_iter.next()? {
-                Ok(probe_tuple) => Some(probe_tuple),
-                Err(error) => return Some(Err(error)),
-            };
-            self.built_offset = 0;
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let (min, max) = self.probe_iter.size_hint();
-        (
-            min.saturating_mul(self.built.len()),
-            max.map(|v| v.saturating_mul(self.built.len())),
-        )
-    }
-}
-
 struct HashJoinIterator<'a, T> {
     probe_iter: Peekable<InternalTuplesIterator<'a, T>>,
-    built: InternalTupleSet<T>,
-    buffered_results: Vec<Result<InternalTuple<T>, QueryEvaluationError>>,
+    probe_tuple: Option<InternalTuple<T>>,
+    built: JoinTable<T>,
+    candidates: JoinCandidates,
+    limits: Limits,
 }
 
 impl<T: Clone + Eq + Hash> Iterator for HashJoinIterator<'_, T> {
@@ -3494,38 +3250,44 @@ impl<T: Clone + Eq + Hash> Iterator for HashJoinIterator<'_, T> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(result) = self.buffered_results.pop() {
-                return Some(result);
+            if let Some(probe_tuple) = &self.probe_tuple {
+                while let Some(built_values) = self.built.next(&mut self.candidates) {
+                    // This loop might run for long without calling any other operator, so we check the cancellation here
+                    if let Err(error) = self.limits.ensure_alive() {
+                        return Some(Err(error));
+                    }
+                    if let Some(tuple) = probe_tuple.combine_with_values(built_values) {
+                        return Some(Ok(tuple));
+                    }
+                }
             }
-            let probe_tuple = match self.probe_iter.next()? {
-                Ok(probe_tuple) => probe_tuple,
+            match self.probe_iter.next()?.and_then(|probe_tuple| {
+                self.candidates = self.built.candidates(&probe_tuple)?;
+                Ok(probe_tuple)
+            }) {
+                Ok(probe_tuple) => self.probe_tuple = Some(probe_tuple),
                 Err(error) => return Some(Err(error)),
-            };
-            self.buffered_results.extend(
-                self.built
-                    .get(&probe_tuple)
-                    .iter()
-                    .filter_map(|built_tuple| probe_tuple.combine_with(built_tuple).map(Ok)),
-            )
+            }
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
+        let max = self.probe_iter.size_hint().1;
         (
             0,
-            self.probe_iter
-                .size_hint()
-                .1
-                .map(|v| v.saturating_mul(self.built.len())),
+            max.and_then(|v| v.checked_add(1)?.checked_mul(self.built.len())),
         )
     }
 }
 
 struct HashLeftJoinIterator<'a, T> {
     left_iter: InternalTuplesIterator<'a, T>,
-    right: InternalTupleSet<T>,
-    buffered_results: Vec<Result<InternalTuple<T>, QueryEvaluationError>>,
+    left_tuple: Option<InternalTuple<T>>,
+    right: JoinTable<T>,
+    candidates: JoinCandidates,
+    is_joined: bool,
     expression: Rc<dyn Fn(&InternalTuple<T>) -> Option<bool> + 'a>,
+    limits: Limits,
 }
 
 impl<T: Clone + Eq + Hash> Iterator for HashLeftJoinIterator<'_, T> {
@@ -3533,35 +3295,43 @@ impl<T: Clone + Eq + Hash> Iterator for HashLeftJoinIterator<'_, T> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(result) = self.buffered_results.pop() {
-                return Some(result);
+            if let Some(left_tuple) = &self.left_tuple {
+                while let Some(right_values) = self.right.next(&mut self.candidates) {
+                    // This loop might run for long without calling any other operator, so we check the cancellation here
+                    if let Err(error) = self.limits.ensure_alive() {
+                        return Some(Err(error));
+                    }
+                    if let Some(tuple) = left_tuple.combine_with_values(right_values) {
+                        if (self.expression)(&tuple).unwrap_or(false) {
+                            self.is_joined = true;
+                            return Some(Ok(tuple));
+                        }
+                    }
+                }
+                let left_tuple = self.left_tuple.take();
+                if !self.is_joined {
+                    // We have not manage to join with anything
+                    return left_tuple.map(Ok);
+                }
             }
-            let left_tuple = match self.left_iter.next()? {
-                Ok(left_tuple) => left_tuple,
+            match self.left_iter.next()?.and_then(|left_tuple| {
+                self.candidates = self.right.candidates(&left_tuple)?;
+                Ok(left_tuple)
+            }) {
+                Ok(left_tuple) => {
+                    self.left_tuple = Some(left_tuple);
+                    self.is_joined = false;
+                }
                 Err(error) => return Some(Err(error)),
-            };
-            self.buffered_results.extend(
-                self.right
-                    .get(&left_tuple)
-                    .iter()
-                    .filter_map(|right_tuple| left_tuple.combine_with(right_tuple))
-                    .filter(|tuple| (self.expression)(tuple).unwrap_or(false))
-                    .map(Ok),
-            );
-            if self.buffered_results.is_empty() {
-                // We have not manage to join with anything
-                return Some(Ok(left_tuple));
             }
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
+        let max = self.left_iter.size_hint().1;
         (
             0,
-            self.left_iter
-                .size_hint()
-                .1
-                .map(|v| v.saturating_mul(self.right.len())),
+            max.and_then(|v| v.checked_add(1)?.checked_mul(self.right.len())),
         )
     }
 }
@@ -3572,7 +3342,7 @@ struct ForLoopLeftJoinIterator<'a, T> {
     left_iter: InternalTuplesIterator<'a, T>,
     current_right: InternalTuplesIterator<'a, T>,
     left_tuple_to_yield: Option<InternalTuple<T>>,
-    cancellation_token: CancellationToken,
+    limits: Limits,
 }
 
 #[cfg(feature = "sep-0006")]
@@ -3595,7 +3365,7 @@ impl<T: Clone> Iterator for ForLoopLeftJoinIterator<'_, T> {
                 Ok(left_tuple) => left_tuple,
                 Err(error) => return Some(Err(error)),
             };
-            if let Err(error) = self.cancellation_token.ensure_alive() {
+            if let Err(error) = self.limits.ensure_alive() {
                 return Some(Err(error));
             }
             self.current_right = (self.right_evaluator)(left_tuple.clone());
@@ -3670,8 +3440,9 @@ struct ConstructIterator<'a, D: QueryableDataset<'a>> {
     eval: SimpleEvaluator<'a, D>,
     iter: InternalTuplesIterator<'a, D::InternalTerm>,
     template: Vec<TripleTemplate>,
+    template_cells: Vec<Option<[TemplateCell<D::InternalTerm>; 3]>>,
     buffered_results: Vec<Result<Triple, QueryEvaluationError>>,
-    already_emitted_results: FxHashSet<Triple>,
+    already_emitted_results: RowSet<D::InternalTerm>,
     bnodes: Vec<BlankNode>,
 }
 
@@ -3688,7 +3459,25 @@ impl<'a, D: QueryableDataset<'a>> Iterator for ConstructIterator<'a, D> {
                     Ok(tuple) => tuple,
                     Err(error) => return Some(Err(error)),
                 };
-                for template in &self.template {
+                for (template, cells) in self.template.iter().zip(&self.template_cells) {
+                    if let Some(cells) = cells {
+                        let cells = cells.each_ref().map(|cell| match cell {
+                            TemplateCell::Constant(term) => Some(term.clone()),
+                            TemplateCell::Variable(variable) => tuple.get(*variable).cloned(),
+                        });
+                        if cells.contains(&None) {
+                            continue;
+                        }
+                        if self.already_emitted_results.len() > 1024 * 1024 {
+                            // We don't want to have a too big memory impact
+                            self.already_emitted_results = RowSet::new(&self.eval.dataset.limits);
+                        }
+                        match self.already_emitted_results.insert(0, &cells) {
+                            Ok((_, true)) => (),
+                            Ok((_, false)) => continue,
+                            Err(error) => return Some(Err(error)),
+                        }
+                    }
                     let (subject, predicate, object) = match (
                         get_triple_template_value(
                             &template.subject,
@@ -3720,29 +3509,11 @@ impl<'a, D: QueryableDataset<'a>> Iterator for ConstructIterator<'a, D> {
                     };
                     if let (Ok(subject), Ok(predicate)) = (subject.try_into(), predicate.try_into())
                     {
-                        let triple = Triple {
+                        self.buffered_results.push(Ok(Triple {
                             subject,
                             predicate,
                             object,
-                        };
-                        // We allocate new blank nodes for each solution,
-                        // triples with blank nodes are likely to be new.
-                        #[cfg(feature = "sparql-12")]
-                        let new_triple = triple.subject.is_blank_node()
-                            || triple.object.is_blank_node()
-                            || triple.object.is_triple()
-                            || self.already_emitted_results.insert(triple.clone());
-                        #[cfg(not(feature = "sparql-12"))]
-                        let new_triple = triple.subject.is_blank_node()
-                            || triple.object.is_blank_node()
-                            || self.already_emitted_results.insert(triple.clone());
-                        if new_triple {
-                            self.buffered_results.push(Ok(triple));
-                            if self.already_emitted_results.len() > 1024 * 1024 {
-                                // We don't want to have a too big memory impact
-                                self.already_emitted_results.clear();
-                            }
-                        }
+                        }));
                     }
                 }
                 self.bnodes.clear(); // We do not reuse blank nodes
@@ -3757,6 +3528,13 @@ impl<'a, D: QueryableDataset<'a>> Iterator for ConstructIterator<'a, D> {
             max.map(|v| v.saturating_mul(self.template.len())),
         )
     }
+}
+
+/// A part of a triple template that gives the same term for the same solution.
+/// It allows to look for duplicates before building the terms.
+enum TemplateCell<T> {
+    Constant(T),
+    Variable(usize),
 }
 
 pub struct TripleTemplate {
@@ -3936,46 +3714,78 @@ impl<'a, D: QueryableDataset<'a>> Iterator for DescribeIterator<'a, D> {
     }
 }
 
-fn transitive_closure<'a, T: Clone + Eq + Hash + 'a, E: 'a, NI: Iterator<Item = Result<T, E>>>(
-    start: impl IntoIterator<Item = Result<T, E>>,
-    mut next: impl FnMut(T) -> NI,
-) -> Box<dyn Iterator<Item = Result<T, E>> + 'a> {
-    let mut todo = match start.into_iter().collect::<Result<Vec<_>, _>>() {
-        Ok(values) => values,
-        Err(error) => return Box::new(once(Err(error))),
-    };
-    let mut all = todo.iter().cloned().collect::<FxHashSet<_>>();
-    while let Some(e) = todo.pop() {
-        for e in next(e) {
-            match e {
-                Ok(e) => {
-                    if all.insert(e.clone()) {
-                        todo.push(e)
-                    }
-                }
-                Err(error) => return Box::new(once(Err(error))),
-            }
-        }
-    }
-    Box::new(all.into_iter().map(Ok))
+/// Drops the values that have already been returned
+fn deduplicate<T: Clone + Eq + Hash, I: Iterator<Item = Result<T, QueryEvaluationError>>>(
+    limits: &Limits,
+    iter: I,
+) -> impl Iterator<Item = Result<T, QueryEvaluationError>> + use<T, I> {
+    let mut found = RowSet::new(limits);
+    iter.filter_map(move |value| insert_new(&mut found, value))
 }
 
-fn look_in_transitive_closure<T: Clone + Eq + Hash, E, NI: Iterator<Item = Result<T, E>>>(
-    start: impl IntoIterator<Item = Result<T, E>>,
-    mut next: impl FnMut(T) -> NI,
-    target: &T,
-) -> Result<bool, E> {
-    let mut todo = start.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let mut all = todo.iter().cloned().collect::<FxHashSet<_>>();
-    while let Some(e) = todo.pop() {
-        if e == *target {
-            return Ok(true);
+/// Returns the value if it is a new one
+fn insert_new<T: Clone + Eq + Hash>(
+    found: &mut RowSet<T>,
+    value: Result<T, QueryEvaluationError>,
+) -> Option<Result<T, QueryEvaluationError>> {
+    let value = match value {
+        Ok(value) => [Some(value)],
+        Err(error) => return Some(Err(error)),
+    };
+    match found.insert(0, &value) {
+        Ok((_, true)) => {
+            let [value] = value;
+            value.map(Ok)
         }
-        for e in next(e) {
-            let e = e?;
-            if all.insert(e.clone()) {
-                todo.push(e);
+        Ok((_, false)) => None,
+        Err(error) => Some(Err(error)),
+    }
+}
+
+/// The values that can be reached from the start, each of them once and as soon as it is found
+fn transitive_closure<'a, T: Clone + Eq + Hash + 'a, SI, NI>(
+    limits: &Limits,
+    start: SI,
+    mut next: impl FnMut(T) -> NI + 'a,
+) -> Box<dyn Iterator<Item = Result<T, QueryEvaluationError>> + 'a>
+where
+    SI: IntoIterator<Item = Result<T, QueryEvaluationError>>,
+    SI::IntoIter: 'a,
+    NI: Iterator<Item = Result<T, QueryEvaluationError>> + 'a,
+{
+    let mut start = start.into_iter().fuse();
+    let mut found = RowSet::new(limits);
+    let mut followed = 0; // We already know what comes after the first values of `found`
+    let mut following: Option<NI> = None;
+    Box::new(from_fn(move || {
+        loop {
+            let value = start.next().or_else(|| following.as_mut()?.next());
+            if let Some(value) = value {
+                if let Some(value) = insert_new(&mut found, value) {
+                    return Some(value);
+                }
+            } else if followed < found.len() {
+                following = found.get(followed)[0].clone().map(&mut next);
+                followed += 1;
+            } else {
+                return None;
             }
+        }
+    }))
+}
+
+fn look_in_transitive_closure<'a, T: Clone + Eq + Hash + 'a, NI>(
+    limits: &Limits,
+    start: impl Iterator<Item = Result<T, QueryEvaluationError>> + 'a,
+    next: impl FnMut(T) -> NI + 'a,
+    target: &T,
+) -> Result<bool, QueryEvaluationError>
+where
+    NI: Iterator<Item = Result<T, QueryEvaluationError>> + 'a,
+{
+    for value in transitive_closure(limits, start, next) {
+        if value? == *target {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -4055,66 +3865,6 @@ impl<
 enum ComparatorFunction<'a, T> {
     Asc(Rc<dyn Fn(&InternalTuple<T>) -> Option<ExpressionTerm> + 'a>),
     Desc(Rc<dyn Fn(&InternalTuple<T>) -> Option<ExpressionTerm> + 'a>),
-}
-
-struct InternalTupleSet<T> {
-    key: Vec<usize>,
-    map: FxHashMap<u64, Vec<InternalTuple<T>>>,
-    len: usize,
-}
-
-impl<T> InternalTupleSet<T> {
-    fn new(key: Vec<usize>) -> Self {
-        Self {
-            key,
-            map: FxHashMap::default(),
-            len: 0,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl<T: Hash> InternalTupleSet<T> {
-    fn insert(&mut self, tuple: InternalTuple<T>) {
-        self.map
-            .entry(self.tuple_key(&tuple))
-            .or_default()
-            .push(tuple);
-        self.len += 1;
-    }
-
-    fn get(&self, tuple: &InternalTuple<T>) -> &[InternalTuple<T>] {
-        self.map.get(&self.tuple_key(tuple)).map_or(&[], |v| v)
-    }
-
-    fn tuple_key(&self, tuple: &InternalTuple<T>) -> u64 {
-        let mut hasher = FxHasher::default();
-        for v in &self.key {
-            if let Some(val) = tuple.get(*v) {
-                val.hash(&mut hasher);
-            }
-        }
-        hasher.finish()
-    }
-
-    fn extend<I: IntoIterator<Item = Result<InternalTuple<T>, QueryEvaluationError>>>(
-        &mut self,
-        iter: I,
-    ) -> Result<(), QueryEvaluationError> {
-        let iter = iter.into_iter();
-        self.map.reserve(iter.size_hint().0);
-        for tuple in iter {
-            self.insert(tuple?);
-        }
-        Ok(())
-    }
 }
 
 struct StatsIterator<'a, T> {
@@ -4436,13 +4186,5 @@ impl CancellationToken {
             self.cancel();
         }
         cancelled
-    }
-
-    fn ensure_alive(&self) -> Result<(), QueryEvaluationError> {
-        if self.is_cancelled() {
-            Err(QueryEvaluationError::Cancelled)
-        } else {
-            Ok(())
-        }
     }
 }
