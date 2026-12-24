@@ -1,7 +1,8 @@
 //! What is a solution and what is not
 #![cfg(test)]
 
-use oxrdf::{Dataset, GraphName, NamedNode, Quad};
+use oxrdf::vocab::xsd;
+use oxrdf::{Dataset, GraphName, Literal, NamedNode, Quad, Term};
 use spareval::{QueryEvaluator, QueryResults};
 use spargebra::SparqlParser;
 
@@ -12,7 +13,7 @@ fn evaluators() -> [QueryEvaluator; 2] {
     ]
 }
 
-/// The quads are given by the names of their nodes, `-` is the default graph
+/// The quads are given by the names of their nodes, `-` is the default graph, and a number is a decimal
 fn solutions(evaluator: &QueryEvaluator, quads: &[&str], query: &str) -> Vec<String> {
     let node = |name: &str| NamedNode::new_unchecked(format!("http://example.com/{name}"));
     let dataset = quads
@@ -23,7 +24,11 @@ fn solutions(evaluator: &QueryEvaluator, quads: &[&str], query: &str) -> Vec<Str
                 "-" => GraphName::DefaultGraph,
                 name => node(name).into(),
             };
-            Quad::new(node(names[0]), node(names[1]), node(names[2]), graph_name)
+            let object = match names[2].parse::<i32>() {
+                Ok(_) => Literal::new_typed_literal(names[2], xsd::DECIMAL).into(),
+                Err(_) => Term::from(node(names[2])),
+            };
+            Quad::new(node(names[0]), node(names[1]), object, graph_name)
         })
         .collect::<Dataset>();
     let query = SparqlParser::new()
@@ -88,6 +93,37 @@ fn blank_nodes_are_not_a_part_of_a_solution() {
                 let query = format!("SELECT * {{ {{ {query} }} FILTER(?n = {count}) }}");
                 assert_eq!(solutions(&evaluator, &quads, &query).len(), 1, "{query}");
                 let query = format!("SELECT {distinct}* {{ {pattern} }}");
+                assert_eq!(
+                    solutions(&evaluator, &quads, &query).len(),
+                    count,
+                    "{query}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_path_can_begin_at_a_literal() {
+    let quads = ["a p 1 -", "b q 2 -"];
+    for (path, count) in [
+        (":p", 0),
+        ("!:q", 0),
+        (":p+", 0),
+        (":p/:q", 0),
+        (":p*", 1),
+        (":p?", 1),
+        ("^:p", 1),
+        ("!^:q", 1),
+        ("(:q|^:p)", 1),
+        ("(:q|^:p)+", 1),
+        ("^:p/:p", 1),
+        ("^(:q?/:p)", 1),
+    ] {
+        for filter in ["?s = 1", "?s IN (1)", "isLiteral(?s)"] {
+            // The literal 2 is a node of the graph too
+            let query = format!("SELECT ?s {{ ?s {path} ?o FILTER({filter} && ?s != 2) }}");
+            for evaluator in evaluators() {
                 assert_eq!(
                     solutions(&evaluator, &quads, &query).len(),
                     count,

@@ -1,6 +1,6 @@
 use crate::algebra::{Expression, GraphPattern};
 use oxrdf::Variable;
-use spargebra::algebra::Function;
+use spargebra::algebra::{Function, PropertyPathExpression};
 use spargebra::term::{GroundTerm, GroundTermPattern, NamedNodePattern};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,10 +30,14 @@ pub fn infer_graph_pattern_types(
             types
         }
         GraphPattern::Path {
-            subject, object, ..
+            subject,
+            path,
+            object,
+            ..
         } => {
-            add_ground_term_pattern_types(subject, &mut types, false);
-            add_ground_term_pattern_types(object, &mut types, true);
+            let (starts_at_object, ends_at_object) = path_ends_at_objects(path);
+            add_ground_term_pattern_types(subject, &mut types, starts_at_object);
+            add_ground_term_pattern_types(object, &mut types, ends_at_object);
             types
         }
         GraphPattern::Graph { graph_name, inner } => {
@@ -137,6 +141,31 @@ pub fn infer_graph_pattern_types(
                 types.intersect_variable_with(v, VariableType::NAMED_NODE)
             }
             types
+        }
+    }
+}
+
+/// If the first and the last node of a path might be the object of a quad, or any node.
+fn path_ends_at_objects(path: &PropertyPathExpression) -> (bool, bool) {
+    match path {
+        PropertyPathExpression::NamedNode(_) | PropertyPathExpression::NegatedPropertySet(_) => {
+            (false, true)
+        }
+        PropertyPathExpression::Reverse(p) => {
+            let (start, end) = path_ends_at_objects(p);
+            (end, start)
+        }
+        PropertyPathExpression::Sequence(a, b) => {
+            (path_ends_at_objects(a).0, path_ends_at_objects(b).1)
+        }
+        PropertyPathExpression::Alternative(a, b) => {
+            let (a_start, a_end) = path_ends_at_objects(a);
+            let (b_start, b_end) = path_ends_at_objects(b);
+            (a_start || b_start, a_end || b_end)
+        }
+        PropertyPathExpression::OneOrMore(p) => path_ends_at_objects(p),
+        PropertyPathExpression::ZeroOrMore(_) | PropertyPathExpression::ZeroOrOne(_) => {
+            (true, true)
         }
     }
 }
