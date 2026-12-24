@@ -95,6 +95,9 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 3998e5fe | none | `COUNT(DISTINCT *)` does not compare the blank nodes of a pattern. |
 | b629db00 | none | The hash tables of large results grow in small steps, see "Long queries". |
 | 1430b243 | none | Counts and different values without returning each quad, see below. |
+| c8e8a74b | 0aaefd78 (in part) | The text of a query or an update keeps its meaning, see below. |
+| 5102367e | none | `inf`, `infinity` and `nan` are not read as floats or doubles. |
+| 9dd52a0f | none | A duration that ends with its `T` is an error. |
 
 ## Re-expressed fixes
 
@@ -181,6 +184,18 @@ has the quads with the same predicate next to each other.
 - DISTINCT is applied before ORDER BY if the order only depends on the projected variables.
 - `lib/spareval/tests/counting.rs` compares the solutions with those of a dataset that can't
   count, and checks which queries read no quad.
+
+**The text of a query.** `(?a + ?b) * ?c` was written as `?a + ?b * ?c`. A filter could end up in
+the group around its own, the DISTINCT, LIMIT and OFFSET of a nested SELECT were taken for those of
+the outer one, and WITH was written as USING, which hides the named graphs.
+
+- Brackets and braces are only added where the text would be read in another way without them.
+  Upstream's `0aaefd78` adds them everywhere. Mere hashes the text of its rules, so that would
+  change the identity of its rule packs, and so will a move to 0.6.
+- The testsuite evaluates each query and each update of W3C a second time, from its text.
+- One form is still written with another meaning: inside of an EXISTS or a LATERAL, a SELECT with
+  GROUP BY that uses a variable of the outer pattern, does not group by it, and gets it back from
+  its VALUES.
 
 **Errors.** An error raised in an EXISTS or skipped by an OFFSET was lost, so a
 cancelled query could end like a complete one.
