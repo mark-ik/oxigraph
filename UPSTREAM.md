@@ -89,6 +89,7 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 65d33708 | 6b243ab1, 6caac536, aadee626 (in part) | Joins are ordered by their estimated cost, see below. |
 | 6cc6bba4 | none | `ExpressionTerm::from_typed_literal`: a value from the text of a literal. |
 | f5c07665 | none | GROUP BY and SERVICE keep the variables and the graph of the outer pattern. |
+| 3b7547fc | none | GROUP BY keeps the types of the outer variables. |
 
 ## Re-expressed fixes
 
