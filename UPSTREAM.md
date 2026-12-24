@@ -91,6 +91,10 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | f5c07665 | none | GROUP BY and SERVICE keep the variables and the graph of the outer pattern. |
 | 3b7547fc | none | GROUP BY keeps the types of the outer variables. |
 | 3ba755af | none | Long queries stop at once and can be limited in memory, see below. |
+| 3b25ce1a | none | A graph that a query names twice with FROM NAMED is read once. |
+| 3998e5fe | none | `COUNT(DISTINCT *)` does not compare the blank nodes of a pattern. |
+| b629db00 | none | The hash tables of large results grow in small steps, see "Long queries". |
+| 1430b243 | none | Counts and different values without returning each quad, see below. |
 
 ## Re-expressed fixes
 
@@ -154,7 +158,8 @@ its own, and nothing checked the cancellation while they were sorted or freed. A
 sort of 5 million solutions went on for 9 s, and a group for 1.5 s.
 
 - `rows.rs` copies the solutions in pieces of 1,024. Joins, MINUS, DISTINCT, GROUP BY,
-  property paths and CONSTRUCT look them up there.
+  property paths and CONSTRUCT look them up there. A hash table with 65,536 places is split
+  in two when it is full, because making a large one larger took up to 15 ms.
 - `sort.rs` writes the keys of ORDER BY as bytes that are in the order of SPARQL, and sorts
   only what is read. With a LIMIT only the solutions that can be returned are kept.
 - `aggregate.rs` keeps the states of all the groups of an aggregate together.
@@ -163,6 +168,19 @@ sort of 5 million solutions went on for 9 s, and a group for 1.5 s.
   The error is returned before what was kept is freed, because that takes tens of
   milliseconds for millions of solutions.
 - A join returns each solution, and a property path each node, as soon as it is found.
+
+**Counts.** A query like `SELECT DISTINCT ?p { ?s ?p ?o }` or
+`SELECT ?p (COUNT(*) AS ?n) { ?s ?p ?o } GROUP BY ?p` read each quad, although an index
+has the quads with the same predicate next to each other.
+
+- A dataset can implement `count_internal_quads` and `count_internal_quads_by` of
+  `QueryableDataset`. Both return `None` by default, and then the quads are read.
+- `counting.rs` uses them for COUNT, with or without DISTINCT, for GROUP BY with one variable
+  or none, and for SELECT DISTINCT with one variable. The pattern has to be a single quad
+  pattern without a repeated variable, over one graph or over all the named ones.
+- DISTINCT is applied before ORDER BY if the order only depends on the projected variables.
+- `lib/spareval/tests/counting.rs` compares the solutions with those of a dataset that can't
+  count, and checks which queries read no quad.
 
 **Errors.** An error raised in an EXISTS or skipped by an OFFSET was lost, so a
 cancelled query could end like a complete one.
