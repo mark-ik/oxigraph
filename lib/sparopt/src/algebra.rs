@@ -1241,16 +1241,36 @@ impl GraphPattern {
                 inner,
                 variables,
                 aggregates,
-            } => Self::Group {
-                inner: Box::new(Self::from_sparql_algebra(inner, blank_nodes)),
-                variables: variables.clone(),
-                aggregates: aggregates
-                    .iter()
-                    .map(|(var, expr)| {
-                        (var.clone(), AggregateExpression::from_sparql_algebra(expr))
-                    })
-                    .collect(),
-            },
+            } => {
+                let mut group_inner = Self::from_sparql_algebra(inner, blank_nodes);
+                let counts_different_solutions = aggregates.iter().any(|(_, aggregate)| {
+                    matches!(
+                        aggregate,
+                        AlAggregateExpression::CountSolutions { distinct: true }
+                    )
+                });
+                if counts_different_solutions && !blank_nodes.is_empty() {
+                    // Blank nodes are not part of the solutions
+                    let mut already_seen = HashSet::new();
+                    let mut visible_variables = Vec::new();
+                    inner.on_in_scope_variable(|variable| {
+                        if already_seen.insert(variable) {
+                            visible_variables.push(variable.clone());
+                        }
+                    });
+                    group_inner = Self::project(group_inner, visible_variables);
+                }
+                Self::Group {
+                    inner: Box::new(group_inner),
+                    variables: variables.clone(),
+                    aggregates: aggregates
+                        .iter()
+                        .map(|(var, expr)| {
+                            (var.clone(), AggregateExpression::from_sparql_algebra(expr))
+                        })
+                        .collect(),
+                }
+            }
             AlGraphPattern::Service {
                 inner,
                 name,

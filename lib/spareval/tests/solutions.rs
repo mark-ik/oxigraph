@@ -62,3 +62,38 @@ fn a_graph_that_is_named_twice_is_read_once() {
         }
     }
 }
+
+#[test]
+fn blank_nodes_are_not_a_part_of_a_solution() {
+    let quads = [
+        "a p b -", "a p c -", "b q d -", "c q d -", "d p a -", "d p d -",
+    ];
+    for (pattern, count, different) in [
+        ("?s :p []", 4, 2),
+        ("?s :p _:b", 4, 2),
+        ("?s :p/:q ?o", 2, 1),
+        ("[] :p/:p ?o", 4, 4),
+        ("?s :p [] . ?s :p []", 8, 2),
+        ("?s :p [ :q ?o ]", 2, 1),
+        ("[] ?p []", 6, 2),
+        ("[] :q []", 2, 1),
+        ("?s :p [] BIND(1 AS ?x)", 4, 2),
+        ("{ ?s :p [] } UNION { ?s :q [] }", 6, 4),
+        ("?s :p [] OPTIONAL { ?s :q [] }", 4, 2),
+        ("{ SELECT ?s { ?s :p ?o } }", 4, 2),
+    ] {
+        for evaluator in evaluators() {
+            for (distinct, count) in [("", count), ("DISTINCT ", different)] {
+                let query = format!("SELECT (COUNT({distinct}*) AS ?n) {{ {pattern} }}");
+                let query = format!("SELECT * {{ {{ {query} }} FILTER(?n = {count}) }}");
+                assert_eq!(solutions(&evaluator, &quads, &query).len(), 1, "{query}");
+                let query = format!("SELECT {distinct}* {{ {pattern} }}");
+                assert_eq!(
+                    solutions(&evaluator, &quads, &query).len(),
+                    count,
+                    "{query}"
+                );
+            }
+        }
+    }
+}
