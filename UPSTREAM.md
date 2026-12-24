@@ -90,6 +90,7 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 6cc6bba4 | none | `ExpressionTerm::from_typed_literal`: a value from the text of a literal. |
 | f5c07665 | none | GROUP BY and SERVICE keep the variables and the graph of the outer pattern. |
 | 3b7547fc | none | GROUP BY keeps the types of the outer variables. |
+| 3ba755af | none | Long queries stop at once and can be limited in memory, see below. |
 
 ## Re-expressed fixes
 
@@ -147,6 +148,21 @@ pattern and uses a for loop whenever it can.
 - `lib/spareval/tests/plans.rs` evaluates each query without a plan and with plans that come
   from no, exact and random estimates, and compares the solutions. The random ones matter: a
   plan that gives a wrong answer is only found if something chooses it.
+
+**Long queries.** Each solution that a join, a sort or a group kept was an allocation of
+its own, and nothing checked the cancellation while they were sorted or freed. A cancelled
+sort of 5 million solutions went on for 9 s, and a group for 1.5 s.
+
+- `rows.rs` copies the solutions in pieces of 1,024. Joins, MINUS, DISTINCT, GROUP BY,
+  property paths and CONSTRUCT look them up there.
+- `sort.rs` writes the keys of ORDER BY as bytes that are in the order of SPARQL, and sorts
+  only what is read. With a LIMIT only the solutions that can be returned are kept.
+- `aggregate.rs` keeps the states of all the groups of an aggregate together.
+- `limits.rs` checks the cancellation in all of them and counts their memory.
+  `QueryEvaluator::with_memory_limit` ends a query with `QueryEvaluationError::MemoryLimit`.
+  The error is returned before what was kept is freed, because that takes tens of
+  milliseconds for millions of solutions.
+- A join returns each solution, and a property path each node, as soon as it is found.
 
 **Errors.** An error raised in an EXISTS or skipped by an OFFSET was lost, so a
 cancelled query could end like a complete one.
