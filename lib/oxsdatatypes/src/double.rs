@@ -192,7 +192,21 @@ impl FromStr for Double {
 
     #[inline]
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        Ok(f64::from_str(input)?.into())
+        Ok(f64::from_str(without_other_names(input))?.into())
+    }
+}
+
+/// The only names of XML Schema are `INF`, `+INF`, `-INF` and `NaN`, but Rust also reads others like `infinity` or `nan`.
+///
+/// Instead of these, this returns a text that Rust does not read.
+pub(super) fn without_other_names(input: &str) -> &str {
+    let is_number = input
+        .bytes()
+        .all(|c| !c.is_ascii_alphabetic() || matches!(c, b'e' | b'E'));
+    if is_number || matches!(input, "INF" | "+INF" | "-INF" | "NaN") {
+        input
+    } else {
+        "unknown"
     }
 }
 
@@ -460,6 +474,12 @@ mod tests {
         assert_eq!(Double::from_str("+1e20")?.to_string(), "1.0E20");
         assert_eq!(Double::from_str(&f64::MIN.to_string())?, Double::MIN);
         assert_eq!(Double::from_str(&f64::MAX.to_string())?, Double::MAX);
+        assert_eq!(Double::from_str("1e999")?, Double::INFINITY);
+        for other in [
+            "inf", "Inf", "-inf", "infinity", "nan", "NAN", "+NaN", "-NaN",
+        ] {
+            Double::from_str(other).unwrap_err();
+        }
         Ok(())
     }
 

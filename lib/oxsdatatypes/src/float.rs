@@ -1,4 +1,4 @@
-use crate::double::format_finite_float;
+use crate::double::{format_finite_float, without_other_names};
 use crate::{Boolean, Double, Integer};
 use std::cmp::Ordering;
 use std::fmt;
@@ -182,7 +182,7 @@ impl FromStr for Float {
 
     #[inline]
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        Ok(f32::from_str(input)?.into())
+        Ok(f32::from_str(without_other_names(input))?.into())
     }
 }
 
@@ -338,6 +338,12 @@ mod tests {
         assert_eq!(Float::from_str("+1e20")?.to_string(), "1.0E20");
         assert_eq!(Float::from_str(&f32::MIN.to_string())?, Float::MIN);
         assert_eq!(Float::from_str(&f32::MAX.to_string())?, Float::MAX);
+        assert_eq!(Float::from_str("1e99")?, Float::INFINITY);
+        for other in [
+            "inf", "Inf", "-inf", "infinity", "nan", "NAN", "+NaN", "-NaN",
+        ] {
+            Float::from_str(other).unwrap_err();
+        }
         Ok(())
     }
 
