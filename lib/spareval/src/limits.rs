@@ -76,6 +76,17 @@ impl UsedMemory {
         self.add(to - from)
     }
 
+    /// They are written in steps because there might be hundreds of megabytes of them
+    pub fn zeros(&mut self, len: usize) -> Result<Vec<u32>, QueryEvaluationError> {
+        self.add(len * size_of::<u32>())?;
+        let mut zeros = Vec::with_capacity(len);
+        while zeros.len() < len {
+            self.ensure_alive()?;
+            zeros.resize(len.min(zeros.len() + (1 << 16)), 0);
+        }
+        Ok(zeros)
+    }
+
     pub fn ensure_alive(&self) -> Result<(), QueryEvaluationError> {
         self.limits.ensure_alive()
     }

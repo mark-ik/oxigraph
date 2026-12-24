@@ -8,6 +8,10 @@ use std::hash::{Hash, Hasher};
 use std::mem::replace;
 
 const ROWS_PER_PIECE: usize = 1024;
+/// A hash table of this size is not made larger but split, because that never takes long
+const PLACES_PER_TABLE: usize = if cfg!(test) { 64 } else { 1 << 16 };
+/// Enough for as many rows as can be numbered. After that the tables are made larger.
+const MAX_COMMON_BITS: u32 = if cfg!(test) { 6 } else { 16 };
 
 /// Solutions, copied one after the other into a few big pieces of memory.
 ///
@@ -23,6 +27,8 @@ struct Piece<T> {
     cells: Vec<Option<T>>,
     /// Number of cells of each row. The end of the shorter rows is unbound.
     width: usize,
+    /// The group of each row, 0 if there are not enough elements
+    groups: Vec<u32>,
 }
 
 impl<T: Clone> Rows<T> {
@@ -52,6 +58,7 @@ impl<T: Clone> Rows<T> {
             self.pieces.push(Piece {
                 cells: Vec::with_capacity(capacity),
                 width: row.len(),
+                groups: Vec::new(),
             });
         }
         let piece = self.pieces.last_mut().unwrap();
@@ -65,10 +72,27 @@ impl<T: Clone> Rows<T> {
         self.memory.add_growth(&piece.cells, capacity)
     }
 
+    fn push_in_group(&mut self, group: u32, row: &[Option<T>]) -> Result<(), QueryEvaluationError> {
+        self.push(row)?;
+        if group > 0 {
+            let groups = &mut self.pieces.last_mut().unwrap().groups;
+            let capacity = groups.capacity();
+            groups.resize((self.len - 1) % ROWS_PER_PIECE, 0);
+            groups.push(group);
+            self.memory.add_growth(groups, capacity)?;
+        }
+        Ok(())
+    }
+
     pub fn get(&self, row: usize) -> &[Option<T>] {
         let piece = &self.pieces[row / ROWS_PER_PIECE];
         let start = row % ROWS_PER_PIECE * piece.width;
         without_unbound_end(&piece.cells[start..start + piece.width])
+    }
+
+    fn is_in_group(&self, group: u32, row: usize) -> bool {
+        let groups = &self.pieces[row / ROWS_PER_PIECE].groups;
+        groups.get(row % ROWS_PER_PIECE).copied().unwrap_or(0) == group
     }
 }
 
@@ -129,9 +153,8 @@ impl<T: Clone + Hash> JoinTable<T> {
         }
         let rows = self.rows.len();
         let hashes = (rows + rows / 2).next_power_of_two();
-        self.rows.memory.add((hashes + rows) * size_of::<u32>())?;
-        self.last = vec![0; hashes];
-        self.previous = vec![0; rows];
+        self.last = self.rows.memory.zeros(hashes)?;
+        self.previous = self.rows.memory.zeros(rows)?;
         for row in 0..rows {
             if row % ROWS_PER_PIECE == 0 {
                 self.rows.memory.ensure_alive()?;
@@ -181,20 +204,62 @@ impl<T: Clone + Hash> JoinTable<T> {
 /// Different rows, or rows that are different in each group
 pub struct RowSet<T> {
     rows: Rows<T>,
-    /// The group of each row, 0 if there are not enough elements
-    groups: Vec<u32>,
-    hashes: Vec<u32>,
-    /// The number of each row plus one, at the place given by its hash or at the first free place after it
-    places: Vec<u32>,
+    tables: Vec<HashTable>,
+    /// Which of the tables has the rows with a hash, for each value of `first_bits(hash, …)`
+    table_numbers: Vec<u32>,
+}
+
+/// The rows whose hashes have some bits in common
+struct HashTable {
+    /// Each row is at the place given by its hash or at the first free place after it
+    places: Vec<Place>,
+    len: usize,
+    common_bits: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Place {
+    hash: u32,
+    /// The number of the row plus one, 0 if the place is free
+    row: u32,
+}
+
+impl HashTable {
+    fn new(places: usize, common_bits: u32) -> Self {
+        Self {
+            places: vec![Place::default(); places],
+            len: 0,
+            common_bits,
+        }
+    }
+
+    /// Returns the number of the row, or the place for it if there is none
+    fn find(&self, hash: u32, is_equal: impl Fn(usize) -> bool) -> Result<usize, usize> {
+        let mut place = hash as usize & (self.places.len() - 1);
+        while let Some(row) = self.places[place].row.checked_sub(1) {
+            let row = row as usize;
+            if self.places[place].hash == hash && is_equal(row) {
+                return Ok(row);
+            }
+            place = (place + 1) & (self.places.len() - 1);
+        }
+        Err(place)
+    }
+
+    fn insert(&mut self, new: Place) {
+        if let Err(place) = self.find(new.hash, |_| false) {
+            self.places[place] = new;
+            self.len += 1;
+        }
+    }
 }
 
 impl<T: Clone + Eq + Hash> RowSet<T> {
     pub fn new(limits: &Limits) -> Self {
         Self {
             rows: Rows::new(limits),
-            groups: Vec::new(),
-            hashes: Vec::new(),
-            places: Vec::new(),
+            tables: vec![HashTable::new(0, 0)],
+            table_numbers: vec![0],
         }
     }
 
@@ -216,56 +281,75 @@ impl<T: Clone + Eq + Hash> RowSet<T> {
         group: usize,
         row: &[Option<T>],
     ) -> Result<(usize, bool), QueryEvaluationError> {
-        if self.hashes.len() == self.hashes.capacity() {
-            self.grow()?;
-        }
         let group = row_number(group)?;
         let row = without_unbound_end(row);
         let hash = hash_values(group, row);
-        let mut place = hash as usize & (self.places.len() - 1);
-        while let Some(number) = self.places[place].checked_sub(1) {
-            let number = number as usize;
-            if self.hashes[number] == hash
-                && self.groups.get(number).copied().unwrap_or(0) == group
-                && self.rows.get(number) == row
-            {
-                return Ok((number, false));
+        let table = loop {
+            let table = self.table_numbers[first_bits(hash, self.table_numbers.len().ilog2())];
+            let HashTable { places, len, .. } = &self.tables[table as usize];
+            // A quarter of the places is always free
+            if *len < places.len() / 4 * 3 {
+                break table as usize;
             }
-            place = (place + 1) & (self.places.len() - 1);
+            self.grow(table as usize, hash)?;
+        };
+        let rows = &self.rows;
+        let is_equal = |number| rows.is_in_group(group, number) && rows.get(number) == row;
+        match self.tables[table].find(hash, is_equal) {
+            Ok(number) => Ok((number, false)),
+            Err(place) => {
+                let number = self.rows.len();
+                self.tables[table].places[place] = Place {
+                    hash,
+                    row: row_number(number + 1)?,
+                };
+                self.tables[table].len += 1;
+                self.rows.push_in_group(group, row)?;
+                Ok((number, true))
+            }
         }
-        let number = self.rows.len();
-        self.places[place] = row_number(number + 1)?;
-        self.rows.push(row)?;
-        self.hashes.push(hash);
-        if group > 0 {
-            let capacity = self.groups.capacity();
-            self.groups.resize(number, 0);
-            self.groups.push(group);
-            self.rows.memory.add_growth(&self.groups, capacity)?;
-        }
-        Ok((number, true))
     }
 
-    fn grow(&mut self) -> Result<(), QueryEvaluationError> {
-        // A quarter of the places is always free
-        let places = (self.places.len() * 2).max(16);
-        let hashes = places / 4 * 3;
-        let added = places - self.places.len() + hashes - self.hashes.len();
-        self.rows.memory.add(added * size_of::<u32>())?;
-        self.hashes.reserve_exact(hashes - self.hashes.len());
-        self.places = vec![0; places];
-        for (number, hash) in self.hashes.iter().enumerate() {
-            if number % ROWS_PER_PIECE == 0 {
-                self.rows.memory.ensure_alive()?;
-            }
-            let mut place = *hash as usize & (places - 1);
-            while self.places[place] != 0 {
-                place = (place + 1) & (places - 1);
-            }
-            self.places[place] = row_number(number + 1)?;
+    /// `hash` is one of those that belong to the table
+    fn grow(&mut self, number: usize, hash: u32) -> Result<(), QueryEvaluationError> {
+        self.rows.memory.ensure_alive()?;
+        let table = &self.tables[number];
+        let places = table.places.len();
+        let common_bits = table.common_bits;
+        let rows = table.places.iter().filter(|place| place.row > 0);
+        if places < PLACES_PER_TABLE || common_bits == MAX_COMMON_BITS {
+            let mut larger = HashTable::new((places * 2).max(16), common_bits);
+            let added = larger.places.len() - places;
+            self.rows.memory.add(added * size_of::<Place>())?;
+            rows.for_each(|row| larger.insert(*row));
+            self.tables[number] = larger;
+            return Ok(());
         }
+        self.rows.memory.add(places * size_of::<Place>())?;
+        let common_bits = common_bits + 1;
+        let mut halves = [(); 2].map(|()| HashTable::new(places, common_bits));
+        for row in rows {
+            halves[first_bits(row.hash, common_bits) % 2].insert(*row);
+        }
+        if self.table_numbers.len() < 1 << common_bits {
+            self.table_numbers = (self.table_numbers.iter())
+                .flat_map(|number| [*number; 2])
+                .collect();
+        }
+        let second = first_bits(hash, common_bits) | 1;
+        let numbers_per_table = self.table_numbers.len() >> common_bits;
+        self.table_numbers[second * numbers_per_table..][..numbers_per_table]
+            .fill(row_number(self.tables.len())?);
+        let [first, second] = halves;
+        self.tables[number] = first;
+        self.tables.push(second);
         Ok(())
     }
+}
+
+/// These bits do not depend on the last ones, that give the place in a table
+fn first_bits(hash: u32, bits: u32) -> usize {
+    (u64::from(hash.wrapping_mul(0x9E37_79B9)) << bits >> 32) as usize
 }
 
 fn row_number(number: usize) -> Result<u32, QueryEvaluationError> {
@@ -393,6 +477,46 @@ mod tests {
         }
         assert!(expected.len() > 1000);
         assert_eq!(set.len(), expected.len());
+        Ok(())
+    }
+
+    #[test]
+    fn tables_are_split_and_made_larger() -> Result<(), QueryEvaluationError> {
+        let mut set = RowSet::new(&limits(None));
+        let row = |i| [Some(i), None, Some(i / 3)];
+        let count = 10_000_usize;
+        for i in 0..count {
+            assert_eq!(set.insert(0, &row(i))?, (i, true));
+            let rows = set.tables.iter().map(|table| table.len);
+            assert_eq!(rows.sum::<usize>(), i + 1);
+        }
+        assert_eq!(set.tables.len(), 1 << MAX_COMMON_BITS);
+        assert_eq!(set.table_numbers.len(), 1 << MAX_COMMON_BITS);
+        let places = |table: &HashTable| table.places.len();
+        assert!(set.tables.iter().all(|table| table.len <= places(table)));
+        assert!(set.tables.iter().map(places).max() <= Some(8 * PLACES_PER_TABLE));
+        for i in 0..count {
+            assert_eq!(set.insert(0, &row(i))?, (i, false));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rows_with_the_same_hash_are_found() -> Result<(), QueryEvaluationError> {
+        #[derive(Clone, PartialEq, Eq)]
+        struct SameHash(usize);
+
+        impl Hash for SameHash {
+            fn hash<H: Hasher>(&self, _: &mut H) {}
+        }
+
+        let mut set = RowSet::new(&limits(None));
+        for is_new in [true, false] {
+            for i in 0..1000 {
+                assert_eq!(set.insert(0, &[Some(SameHash(i))])?, (i, is_new));
+            }
+        }
+        assert!(set.tables.len() <= 1 << MAX_COMMON_BITS);
         Ok(())
     }
 
