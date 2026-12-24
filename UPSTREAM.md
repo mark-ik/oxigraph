@@ -98,6 +98,7 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | c8e8a74b | 0aaefd78 (in part) | The text of a query or an update keeps its meaning, see below. |
 | 5102367e | none | `inf`, `infinity` and `nan` are not read as floats or doubles. |
 | 9dd52a0f | none | A duration that ends with its `T` is an error. |
+| bd23ab1c | none | The first node of a path such as `:p*` or `^:p` can be a literal. |
 
 ## Re-expressed fixes
 
