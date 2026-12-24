@@ -175,7 +175,7 @@ fn evaluate_evaluation_test(test: &Test) -> Result<()> {
         .context("Failure to parse query")?;
 
     // We check parsing roundtrip
-    SparqlParser::new()
+    let serialized_query = SparqlParser::new()
         .parse_query(&query.to_string())
         .with_context(|| format!("Failure to deserialize \"{query}\""))?;
 
@@ -205,12 +205,14 @@ fn evaluate_evaluation_test(test: &Test) -> Result<()> {
         false
     };
 
-    for with_query_optimizer in [true, false] {
+    for (query, with_query_optimizer) in
+        [(&query, true), (&query, false), (&serialized_query, true)]
+    {
         let mut evaluator = evaluator.clone();
         if !with_query_optimizer {
             evaluator = evaluator.without_optimizations();
         }
-        let actual_results = evaluator.prepare(&query).execute(&dataset)?;
+        let actual_results = evaluator.prepare(query).execute(&dataset)?;
         let actual_results = StaticQueryResults::from_query_results(actual_results, with_order)
             .with_context(|| format!("Error when executing {query}"))?;
 
@@ -248,14 +250,6 @@ fn evaluate_negative_update_syntax_test(test: &Test) -> Result<()> {
 }
 
 fn evaluate_update_evaluation_test(test: &Test) -> Result<()> {
-    let store = Store::new()?;
-    if let Some(data) = &test.data {
-        load_to_store(data, &store, GraphName::DefaultGraph)?;
-    }
-    for (name, value) in &test.graph_data {
-        load_to_store(value, &store, name.clone())?;
-    }
-
     let result_store = Store::new()?;
     if let Some(data) = &test.result {
         load_to_store(data, &result_store, GraphName::DefaultGraph)?;
@@ -271,23 +265,33 @@ fn evaluate_update_evaluation_test(test: &Test) -> Result<()> {
         .context("Failure to parse update")?;
 
     // We check parsing roundtrip
-    SparqlParser::new()
+    let serialized_update = SparqlParser::new()
         .parse_update(&update.to_string())
         .with_context(|| format!("Failure to deserialize \"{update}\""))?;
 
-    store
-        .update(update.clone())
-        .context("Failure to execute update")?;
-    let mut store_dataset: Dataset = store.iter().collect::<Result<_, _>>()?;
-    store_dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
     let mut result_store_dataset: Dataset = result_store.iter().collect::<Result<_, _>>()?;
     result_store_dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
-    ensure!(
-        store_dataset == result_store_dataset,
-        "Not isomorphic result dataset.\nDiff:\n{}\nParsed update:\n{}\n",
-        dataset_diff(&result_store_dataset, &store_dataset),
-        update
-    );
+
+    for update in [update, serialized_update] {
+        let store = Store::new()?;
+        if let Some(data) = &test.data {
+            load_to_store(data, &store, GraphName::DefaultGraph)?;
+        }
+        for (name, value) in &test.graph_data {
+            load_to_store(value, &store, name.clone())?;
+        }
+        store
+            .update(update.clone())
+            .context("Failure to execute update")?;
+        let mut store_dataset: Dataset = store.iter().collect::<Result<_, _>>()?;
+        store_dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
+        ensure!(
+            store_dataset == result_store_dataset,
+            "Not isomorphic result dataset.\nDiff:\n{}\nParsed update:\n{}\n",
+            dataset_diff(&result_store_dataset, &store_dataset),
+            update
+        );
+    }
     Ok(())
 }
 

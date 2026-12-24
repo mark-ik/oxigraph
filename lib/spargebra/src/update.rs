@@ -251,6 +251,21 @@ impl fmt::Display for GraphUpdateOperation {
                 using,
                 pattern,
             } => {
+                // WITH, unlike USING, keeps the named graphs of the dataset
+                let with = using.as_ref().and_then(|using| {
+                    let in_default_graph = delete
+                        .iter()
+                        .map(|quad| &quad.graph_name)
+                        .chain(insert.iter().map(|quad| &quad.graph_name))
+                        .any(|graph_name| *graph_name == GraphNamePattern::DefaultGraph);
+                    match using.default.as_slice() {
+                        [with] if using.named.is_none() && !in_default_graph => Some(with),
+                        _ => None,
+                    }
+                });
+                if let Some(with) = with {
+                    writeln!(f, "WITH {with}")?;
+                }
                 if !delete.is_empty() {
                     writeln!(f, "DELETE {{")?;
                     for quad in delete {
@@ -265,7 +280,7 @@ impl fmt::Display for GraphUpdateOperation {
                     }
                     writeln!(f, "}}")?;
                 }
-                if let Some(using) = using {
+                if let (Some(using), None) = (using, with) {
                     for g in &using.default {
                         writeln!(f, "USING {g}")?;
                     }

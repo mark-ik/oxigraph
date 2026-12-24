@@ -265,6 +265,41 @@ impl Expression {
             }
         })
     }
+
+    /// How tightly the operator of this expression binds: 0 for a sum, 1 for a product, 2 for a sign or a `!`.
+    /// The other expressions never need brackets.
+    fn precedence(&self) -> u8 {
+        match self {
+            Self::Add(..) | Self::Subtract(..) => 0,
+            Self::Multiply(..) | Self::Divide(..) => 1,
+            Self::UnaryPlus(_) | Self::UnaryMinus(_) => 2,
+            Self::Not(e) if !matches!(e.as_ref(), Self::Exists(_)) => 2,
+            _ => 3,
+        }
+    }
+
+    /// Writes this expression as a part of another one that takes operators from `precedence` on.
+    fn operand(&self, precedence: u8) -> impl fmt::Display + '_ {
+        Operand {
+            expression: self,
+            in_brackets: self.precedence() < precedence,
+        }
+    }
+}
+
+struct Operand<'a> {
+    expression: &'a Expression,
+    in_brackets: bool,
+}
+
+impl fmt::Display for Operand<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.in_brackets {
+            write!(f, "({})", self.expression)
+        } else {
+            self.expression.fmt(f)
+        }
+    }
 }
 
 impl fmt::Display for Expression {
@@ -295,22 +330,22 @@ impl fmt::Display for Expression {
                 f.write_str(")")
             }
             Self::Add(a, b) => {
-                write!(f, "{a} + {b}")
+                write!(f, "{} + {}", a.operand(0), b.operand(1))
             }
             Self::Subtract(a, b) => {
-                write!(f, "{a} - {b}")
+                write!(f, "{} - {}", a.operand(0), b.operand(1))
             }
             Self::Multiply(a, b) => {
-                write!(f, "{a} * {b}")
+                write!(f, "{} * {}", a.operand(1), b.operand(2))
             }
             Self::Divide(a, b) => {
-                write!(f, "{a} / {b}")
+                write!(f, "{} / {}", a.operand(1), b.operand(2))
             }
-            Self::UnaryPlus(e) => write!(f, "+{e}"),
-            Self::UnaryMinus(e) => write!(f, "-{e}"),
+            Self::UnaryPlus(e) => write!(f, "+{}", e.operand(3)),
+            Self::UnaryMinus(e) => write!(f, "-{}", e.operand(3)),
             Self::Not(e) => match e.as_ref() {
                 Self::Exists(p) => write!(f, "NOT EXISTS {{ {p} }}"),
-                e => write!(f, "!{e}"),
+                e => write!(f, "!{}", e.operand(3)),
             },
             Self::FunctionCall(function, parameters) => {
                 write!(f, "{function}")?;
@@ -668,8 +703,61 @@ pub enum GraphPattern {
     },
 }
 
+impl Default for GraphPattern {
+    fn default() -> Self {
+        Self::Bgp {
+            patterns: Vec::new(),
+        }
+    }
+}
+
 impl fmt::Display for GraphPattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_elements(f, &mut Vec::new())
+    }
+}
+
+impl GraphPattern {
+    /// Writes this pattern as the first elements of a group.
+    ///
+    /// A filter applies to its whole group, wherever it stands in it. `later` has the variables that it would also
+    /// see there: those of the elements that follow and, inside of an `OPTIONAL`, those before it.
+    fn fmt_first<'a>(
+        &'a self,
+        f: &mut fmt::Formatter<'_>,
+        later: &mut Vec<&'a Variable>,
+    ) -> fmt::Result {
+        if let Self::Filter { expr, .. } = self {
+            let mut sees_more = false;
+            expr.lookup_used_variable(&mut |v| sees_more |= later.contains(&v));
+            if sees_more {
+                return write!(f, "{{ {self} }}");
+            }
+        }
+        self.fmt_elements(f, later)
+    }
+
+    /// Whether the first element of this pattern applies to what stands before it in a group.
+    fn changes_what_precedes(&self) -> bool {
+        match self {
+            Self::Join { left, .. } => left.changes_what_precedes(),
+            Self::LeftJoin { .. }
+            | Self::Minus { .. }
+            | Self::Extend { .. }
+            | Self::Filter { .. } => true,
+            #[cfg(feature = "sep-0006")]
+            Self::Lateral { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Writes this pattern as elements of a group, see [`Self::fmt_first`].
+    fn fmt_elements<'a>(
+        &'a self,
+        f: &mut fmt::Formatter<'_>,
+        later: &mut Vec<&'a Variable>,
+    ) -> fmt::Result {
+        let outside = later.len();
         match self {
             Self::Bgp { patterns } => {
                 for pattern in patterns {
@@ -683,19 +771,15 @@ impl fmt::Display for GraphPattern {
                 object,
             } => write!(f, "{subject} {path} {object} ."),
             Self::Join { left, right } => {
-                match right.as_ref() {
-                    Self::LeftJoin { .. }
-                    | Self::Minus { .. }
-                    | Self::Extend { .. }
-                    | Self::Filter { .. } => {
-                        // The second block might be considered as a modification of the first one.
-                        write!(f, "{left} {{ {right} }}")
-                    }
-                    #[cfg(feature = "sep-0006")]
-                    Self::Lateral { .. } => {
-                        write!(f, "{left} {{ {right} }}")
-                    }
-                    _ => write!(f, "{left} {right}"),
+                right.on_in_scope_variable(|v| later.push(v));
+                left.fmt_first(f, later)?;
+                later.truncate(outside);
+                if right.changes_what_precedes() {
+                    // The second block might be considered as a modification of the first one.
+                    write!(f, " {{ {right} }}")
+                } else {
+                    f.write_str(" ")?;
+                    right.fmt_elements(f, later)
                 }
             }
             Self::LeftJoin {
@@ -703,18 +787,26 @@ impl fmt::Display for GraphPattern {
                 right,
                 expression,
             } => {
+                right.on_in_scope_variable(|v| later.push(v));
+                left.fmt_first(f, later)?;
+                f.write_str(" OPTIONAL { ")?;
+                let mut before = Vec::new();
+                left.on_in_scope_variable(|v| before.push(v));
+                right.fmt_first(f, &mut before)?;
                 if let Some(expr) = expression {
-                    write!(f, "{left} OPTIONAL {{ {right} FILTER({expr}) }}")
-                } else {
-                    write!(f, "{left} OPTIONAL {{ {right} }}")
+                    write!(f, " FILTER({expr})")?;
                 }
+                f.write_str(" }")
             }
             #[cfg(feature = "sep-0006")]
             Self::Lateral { left, right } => {
-                write!(f, "{left} LATERAL {{ {right} }}")
+                right.on_in_scope_variable(|v| later.push(v));
+                left.fmt_first(f, later)?;
+                write!(f, " LATERAL {{ {right} }}")
             }
             Self::Filter { expr, inner } => {
-                write!(f, "{inner} FILTER({expr})")
+                inner.fmt_first(f, later)?;
+                write!(f, " FILTER({expr})")
             }
             Self::Union { left, right } => write!(f, "{{ {left} }} UNION {{ {right} }}"),
             Self::Graph { name, inner } => {
@@ -724,8 +816,15 @@ impl fmt::Display for GraphPattern {
                 inner,
                 variable,
                 expression,
-            } => write!(f, "{inner} BIND({expression} AS {variable})"),
-            Self::Minus { left, right } => write!(f, "{left} MINUS {{ {right} }}"),
+            } => {
+                later.push(variable);
+                inner.fmt_first(f, later)?;
+                write!(f, " BIND({expression} AS {variable})")
+            }
+            Self::Minus { left, right } => {
+                left.fmt_first(f, later)?;
+                write!(f, " MINUS {{ {right} }}")
+            }
             Self::Service {
                 name,
                 inner,
@@ -789,17 +888,7 @@ impl fmt::Display for GraphPattern {
             ),
         }
     }
-}
 
-impl Default for GraphPattern {
-    fn default() -> Self {
-        Self::Bgp {
-            patterns: Vec::new(),
-        }
-    }
-}
-
-impl GraphPattern {
     /// Formats using the [SPARQL S-Expression syntax](https://jena.apache.org/documentation/notes/sse.html).
     pub(crate) fn fmt_sse(&self, f: &mut impl fmt::Write) -> fmt::Result {
         match self {
@@ -1222,101 +1311,88 @@ impl<'a> SparqlGraphRootPattern<'a> {
 
 impl fmt::Display for SparqlGraphRootPattern<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut distinct = false;
-        let mut reduced = false;
-        let mut order = None;
+        // The parts of one SELECT, from the last that applies to the first. What is left is its WHERE, maybe with a
+        // SELECT of its own.
+        let mut child = self.pattern;
         let mut start = 0;
         let mut length = None;
+        if let GraphPattern::Slice {
+            inner,
+            start: s,
+            length: l,
+        } = child
+        {
+            start = *s;
+            length = *l;
+            child = inner;
+        }
+        let mut option = "";
+        if let GraphPattern::Distinct { inner } = child {
+            option = " DISTINCT";
+            child = inner;
+        } else if let GraphPattern::Reduced { inner } = child {
+            option = " REDUCED";
+            child = inner;
+        }
         let mut project = Vec::new();
+        if let GraphPattern::Project { inner, variables } = child {
+            project.extend(variables.iter().map(|v| (v, None)));
+            child = inner;
+        }
+        let mut order = None;
+        if let GraphPattern::OrderBy { inner, expression } = child {
+            order = Some(expression);
+            child = inner;
+        }
+        while let GraphPattern::Extend {
+            inner,
+            expression,
+            variable,
+        } = child
+        {
+            // This simplification only works if the extended variable is in the projection and not used in another expression of the projection.
+            let used = project.iter().any(|(_, expr)| {
+                expr.is_some_and(|expr: &Expression| {
+                    let mut found = false;
+                    expr.lookup_used_variable(&mut |v| found |= v == variable);
+                    found
+                })
+            });
+            let Some((_, expr)) = project.iter_mut().find(|(v, _)| *v == variable && !used) else {
+                break;
+            };
+            *expr = Some(expression);
+            child = inner;
+        }
 
-        let mut child = self.pattern;
-        loop {
-            match child {
-                GraphPattern::OrderBy { inner, expression } => {
-                    order = Some(expression);
-                    child = inner;
-                }
-                GraphPattern::Project { inner, variables } if project.is_empty() => {
-                    project.extend(variables.iter().map(|v| (v, None)));
-                    child = inner;
-                }
-                GraphPattern::Distinct { inner } => {
-                    distinct = true;
-                    child = inner;
-                }
-                GraphPattern::Reduced { inner } => {
-                    reduced = true;
-                    child = inner;
-                }
-                GraphPattern::Slice {
-                    inner,
-                    start: s,
-                    length: l,
-                } => {
-                    start = *s;
-                    length = *l;
-                    child = inner;
-                }
-                GraphPattern::Extend {
-                    inner,
-                    expression,
-                    variable,
-                } if project.iter().any(|(v, _)| *v == variable)
-                    && !project.iter().any(|(_, expr)| {
-                        expr.is_some_and(|expr: &Expression| {
-                            let mut found = false;
-                            expr.lookup_used_variable(&mut |v| found |= v == variable);
-                            found
-                        })
-                    }) =>
-                {
-                    // This simplification only works if the extended variable is in the projection and not used in another expression of the projection.
-                    project
-                        .iter_mut()
-                        .find(|(v, _)| *v == variable)
-                        .ok_or(fmt::Error)?
-                        .1 = Some(expression);
-                    child = inner
-                }
-                p => {
-                    f.write_str("SELECT")?;
-                    if distinct {
-                        f.write_str(" DISTINCT")?;
-                    }
-                    if reduced {
-                        f.write_str(" REDUCED")?;
-                    }
-                    if project.is_empty() {
-                        f.write_str(" *")?;
-                    } else {
-                        for (variable, expr) in project {
-                            if let Some(expr) = expr {
-                                write!(f, " ({expr} AS {variable})")
-                            } else {
-                                write!(f, " {variable}")
-                            }?;
-                        }
-                    }
-                    if let Some(dataset) = self.dataset {
-                        write!(f, " {dataset}")?;
-                    }
-                    write!(f, " WHERE {{ {p} }}")?;
-                    if let Some(order) = order {
-                        f.write_str(" ORDER BY")?;
-                        for c in order {
-                            write!(f, " {c}")?;
-                        }
-                    }
-                    if start > 0 {
-                        write!(f, " OFFSET {start}")?;
-                    }
-                    if let Some(length) = length {
-                        write!(f, " LIMIT {length}")?;
-                    }
-                    return Ok(());
-                }
+        write!(f, "SELECT{option}")?;
+        if project.is_empty() {
+            f.write_str(" *")?;
+        }
+        for (variable, expr) in project {
+            if let Some(expr) = expr {
+                write!(f, " ({expr} AS {variable})")
+            } else {
+                write!(f, " {variable}")
+            }?;
+        }
+        if let Some(dataset) = self.dataset {
+            write!(f, " {dataset}")?;
+        }
+        write!(f, " WHERE {{ {child} }}")?;
+        if let Some(order) = order {
+            f.write_str(" ORDER BY")?;
+            for c in order {
+                write!(f, " {c}")?;
             }
         }
+        if start > 0 {
+            write!(f, " OFFSET {start}")?;
+        }
+        if let Some(length) = length {
+            write!(f, " LIMIT {length}")?;
+        }
+        Ok(())
     }
 }
 
