@@ -99,6 +99,7 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 5102367e | none | `inf`, `infinity` and `nan` are not read as floats or doubles. |
 | 9dd52a0f | none | A duration that ends with its `T` is an error. |
 | bd23ab1c | none | The first node of a path such as `:p*` or `^:p` can be a literal. |
+| adf78c8a | none | The planner knows that a SERVICE gets no value from the outer pattern. |
 
 ## Re-expressed fixes
 
