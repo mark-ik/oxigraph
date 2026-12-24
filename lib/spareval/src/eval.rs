@@ -90,7 +90,8 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
                         .collect()
                 })
                 .transpose()
-                .map_err(|e: D::Error| QueryEvaluationError::Dataset(Box::new(e)))?,
+                .map_err(|e: D::Error| QueryEvaluationError::Dataset(Box::new(e)))?
+                .map(without_duplicates),
             named: specification
                 .named
                 .map(|graph_names| {
@@ -100,7 +101,8 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
                         .collect()
                 })
                 .transpose()
-                .map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))?,
+                .map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))?
+                .map(without_duplicates),
         };
         Ok(Self {
             dataset: Rc::new(dataset),
@@ -392,6 +394,13 @@ impl<'a, D: QueryableDataset<'a>> Clone for EvalDataset<'a, D> {
 struct EncodedDatasetSpec<T> {
     default: Option<Vec<Option<T>>>,
     named: Option<Vec<T>>,
+}
+
+/// A graph is only once in a dataset, even if a query names it twice
+fn without_duplicates<T: Clone + Eq + Hash>(mut graph_names: Vec<T>) -> Vec<T> {
+    let mut already_seen = FxHashSet::default();
+    graph_names.retain(|graph_name| already_seen.insert(graph_name.clone()));
+    graph_names
 }
 
 #[derive(Clone)]
