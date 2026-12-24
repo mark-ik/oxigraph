@@ -6,8 +6,8 @@ use crate::join_planner::plan_joins;
 use crate::type_inference::{
     VariableType, VariableTypes, infer_expression_type, infer_graph_pattern_types,
 };
-#[cfg(feature = "sep-0006")]
 use oxrdf::Variable;
+use spargebra::algebra::Function;
 #[cfg(feature = "sep-0006")]
 use spargebra::algebra::PropertyPathExpression;
 #[cfg(feature = "sep-0006")]
@@ -161,7 +161,7 @@ impl Optimizer {
                 variables,
             ),
             GraphPattern::Distinct { inner } => {
-                GraphPattern::distinct(Self::normalize_pattern(*inner, input_types))
+                distinct_before_sort(Self::normalize_pattern(*inner, input_types))
             }
             GraphPattern::Reduced { inner } => {
                 GraphPattern::reduced(Self::normalize_pattern(*inner, input_types))
@@ -1057,6 +1057,91 @@ fn are_no_expression_variables_bound(
         .used_variables()
         .into_iter()
         .all(|v| variable_types.get(v) == VariableType::UNDEF)
+}
+
+/// Applies DISTINCT.
+///
+/// If the solutions are sorted by what only depends on the projected variables,
+/// the duplicates are removed first, so there is less to sort.
+fn distinct_before_sort(pattern: GraphPattern) -> GraphPattern {
+    let GraphPattern::Project {
+        inner: projected,
+        variables,
+    } = pattern
+    else {
+        return GraphPattern::distinct(pattern);
+    };
+    let GraphPattern::OrderBy {
+        inner: sorted,
+        expression,
+    } = *projected
+    else {
+        return GraphPattern::distinct(GraphPattern::project(*projected, variables));
+    };
+    // The values to sort by are computed right before the sort
+    let mut inner = *sorted;
+    let mut values = Vec::new();
+    loop {
+        match inner {
+            GraphPattern::Extend {
+                inner: extended,
+                variable,
+                expression,
+            } if !variables.contains(&variable)
+                && is_same_if_variables_are(&expression, &variables) =>
+            {
+                values.push((variable, expression));
+                inner = *extended;
+            }
+            other => {
+                inner = other;
+                break;
+            }
+        }
+    }
+    let depends_on_projection = expression.iter().all(|e| {
+        let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = e;
+        is_same_if_variables_are(e, &variables)
+            || matches!(e, Expression::Variable(v) if values.iter().any(|(value, _)| value == v))
+    });
+    if depends_on_projection {
+        inner = GraphPattern::distinct(GraphPattern::project(inner, variables.clone()));
+    }
+    let has_values = !values.is_empty();
+    for (variable, expression) in values.into_iter().rev() {
+        inner = GraphPattern::extend(inner, variable, expression);
+    }
+    inner = GraphPattern::order_by(inner, expression);
+    if !depends_on_projection {
+        GraphPattern::distinct(GraphPattern::project(inner, variables))
+    } else if has_values {
+        GraphPattern::project(inner, variables)
+    } else {
+        inner
+    }
+}
+
+/// If an expression has the same value in all the solutions in which these variables have the same values.
+///
+/// It only looks into what ORDER BY is usually applied to.
+fn is_same_if_variables_are(expression: &Expression, variables: &[Variable]) -> bool {
+    match expression {
+        Expression::NamedNode(_) | Expression::Literal(_) => true,
+        Expression::Variable(variable) | Expression::Bound(variable) => {
+            variables.contains(variable)
+        }
+        Expression::FunctionCall(function, arguments) => {
+            !matches!(
+                function,
+                Function::Rand
+                    | Function::BNode
+                    | Function::Uuid
+                    | Function::StrUuid
+                    | Function::Custom(_)
+            ) && (arguments.iter()).all(|argument| is_same_if_variables_are(argument, variables))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(feature = "sep-0006")]

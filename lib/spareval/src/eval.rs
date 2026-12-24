@@ -1,9 +1,10 @@
 use crate::aggregate::{
     Accumulator, AggregateBuilder, accumulate, count, count_solutions, sample, text_size,
 };
+use crate::counting::{CountedGroups, Counts, DifferentTerms};
 #[cfg(feature = "sparql-12")]
 use crate::dataset::ExpressionTriple;
-use crate::dataset::{ExpressionTerm, InternalQuad, InternalTriple, QueryableDataset};
+use crate::dataset::{ExpressionTerm, InternalQuad, InternalTriple, QuadPlace, QueryableDataset};
 use crate::error::QueryEvaluationError;
 use crate::expression::{
     CustomFunctionRegistry, ExpressionEvaluator, ExpressionEvaluatorContext, NumericBinaryOperands,
@@ -55,7 +56,7 @@ type InternalTupleEvaluator<'a, T> =
     Rc<dyn Fn(InternalTuple<T>) -> InternalTuplesIterator<'a, T> + 'a>;
 
 /// Wrapper on top of [`QueryableDataset`]
-struct EvalDataset<'a, D: QueryableDataset<'a>> {
+pub struct EvalDataset<'a, D: QueryableDataset<'a>> {
     dataset: Rc<D>,
     specification: EncodedDatasetSpec<D::InternalTerm>,
     limits: Limits,
@@ -237,6 +238,62 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
         }
     }
 
+    /// Counts what `internal_quads_for_pattern` returns, or returns `None` if the dataset can't do it faster
+    pub fn count_internal_quads(
+        &self,
+        subject: Option<&D::InternalTerm>,
+        predicate: Option<&D::InternalTerm>,
+        object: Option<&D::InternalTerm>,
+        graph_name: Option<Option<&D::InternalTerm>>,
+    ) -> Option<Result<u64, QueryEvaluationError>> {
+        let graph_name = self.graph_to_count(graph_name)?;
+        if let Err(error) = self.limits.ensure_alive() {
+            return Some(Err(error));
+        }
+        let count = (self.dataset).count_internal_quads(subject, predicate, object, graph_name)?;
+        Some(count.map_err(|e| QueryEvaluationError::Dataset(Box::new(e))))
+    }
+
+    /// Counts what `internal_quads_for_pattern` returns for each term in a place,
+    /// or returns `None` if the dataset can't do it faster
+    pub fn count_internal_quads_by(
+        &self,
+        subject: Option<&D::InternalTerm>,
+        predicate: Option<&D::InternalTerm>,
+        object: Option<&D::InternalTerm>,
+        graph_name: Option<Option<&D::InternalTerm>>,
+        place: QuadPlace,
+    ) -> Option<Counts<'a, D::InternalTerm>> {
+        let graph_name = self.graph_to_count(graph_name)?;
+        let counts = (self.dataset)
+            .count_internal_quads_by(subject, predicate, object, graph_name, place)?;
+        let limits = self.limits.clone();
+        Some(Box::new(counts.map(move |r| {
+            limits.ensure_alive()?;
+            r.map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))
+        })))
+    }
+
+    /// The graph of the dataset that a pattern reads, with `Some(None)` for all the named ones,
+    /// or `None` if the dataset of the query makes it something else
+    #[expect(clippy::option_option)]
+    fn graph_to_count<'b>(
+        &'b self,
+        graph_name: Option<Option<&'b D::InternalTerm>>,
+    ) -> Option<Option<Option<&'b D::InternalTerm>>> {
+        let named = self.specification.named.as_ref();
+        match graph_name {
+            Some(Some(name)) => named
+                .is_none_or(|names| names.contains(name))
+                .then_some(graph_name),
+            Some(None) => match self.specification.default.as_deref()? {
+                [name] => Some(Some(name.as_ref())),
+                _ => None,
+            },
+            None => named.is_none().then_some(None),
+        }
+    }
+
     fn internal_named_graphs(
         &self,
     ) -> Box<dyn Iterator<Item = Result<D::InternalTerm, QueryEvaluationError>> + 'a> {
@@ -292,7 +349,7 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
             .map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))
     }
 
-    fn internalize_expression_term(
+    pub fn internalize_expression_term(
         &self,
         term: ExpressionTerm,
     ) -> Result<D::InternalTerm, QueryEvaluationError> {
@@ -429,6 +486,10 @@ impl<T> InternalTuple<T> {
         &self.inner
     }
 
+    pub fn graph_name(&self) -> Option<&T> {
+        self.graph_name.as_ref()
+    }
+
     fn is_empty(&self) -> bool {
         self.inner.iter().all(Option::is_none)
     }
@@ -437,6 +498,14 @@ impl<T> InternalTuple<T> {
 impl<T: Clone> InternalTuple<T> {
     pub fn iter(&self) -> impl Iterator<Item = Option<T>> + '_ {
         self.inner.iter().cloned()
+    }
+
+    /// The same graph with only this value, which becomes the first one
+    pub fn with_only(&self, index: usize) -> Self {
+        Self {
+            inner: vec![self.get(index).cloned()],
+            graph_name: self.graph_name.clone(),
+        }
     }
 
     pub fn set(&mut self, index: usize, value: T) {
@@ -499,7 +568,7 @@ impl<T> IntoIterator for InternalTuple<T> {
     }
 }
 
-type InternalTuplesIterator<'a, T> =
+pub type InternalTuplesIterator<'a, T> =
     Box<dyn Iterator<Item = Result<InternalTuple<T>, QueryEvaluationError>> + 'a>;
 
 /// Returns the error at once and frees what was kept when the iterator is dropped,
@@ -1567,9 +1636,14 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 let (child, child_stats) = self.graph_pattern_evaluator(inner, encoded_variables);
                 stat_children.push(child_stats);
                 let child = child?;
-                let limits = self.dataset.limits.clone();
+                let terms = DifferentTerms::new(inner, encoded_variables, &self.dataset)?;
+                let dataset = self.dataset.clone();
                 Rc::new(move |from| {
-                    let mut already_seen = RowSet::new(&limits);
+                    let terms = terms.as_ref();
+                    if let Some(terms) = terms.and_then(|terms| terms.evaluate(&from, &dataset)) {
+                        return terms;
+                    }
+                    let mut already_seen = RowSet::new(&dataset.limits);
                     Box::new(child(from).filter_map(move |tuple| {
                         let is_new = tuple.as_ref().map_or(Ok(true), |tuple| {
                             Ok(already_seen.insert(0, tuple.values())?.1)
@@ -1690,8 +1764,21 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     .iter()
                     .map(|(variable, _)| encode_variable(encoded_variables, variable))
                     .collect::<Rc<[_]>>();
+                let counted = CountedGroups::new(
+                    inner,
+                    variables,
+                    aggregates,
+                    encoded_variables,
+                    &self.dataset,
+                )?;
                 let dataset = self.dataset.clone();
                 Rc::new(move |from| {
+                    let counted = counted.as_ref();
+                    if let Some(groups) =
+                        counted.and_then(|groups| groups.evaluate(&from, &dataset))
+                    {
+                        return groups;
+                    }
                     let limits = &dataset.limits;
                     let mut groups = RowSet::new(limits);
                     let mut aggregates = aggregate_builders
@@ -2416,7 +2503,7 @@ impl Accumulator for CustomAccumulator {
     }
 }
 
-fn encode_variable(variables: &mut Vec<Variable>, variable: &Variable) -> usize {
+pub fn encode_variable(variables: &mut Vec<Variable>, variable: &Variable) -> usize {
     if let Some(key) = slice_key(variables, variable) {
         key
     } else {
@@ -2708,7 +2795,7 @@ fn cmp_triples(a: &ExpressionTriple, b: &ExpressionTriple) -> Ordering {
     }
 }
 
-enum TupleSelector<T> {
+pub enum TupleSelector<T> {
     Constant(T),
     Variable(usize),
     #[cfg(feature = "sparql-12")]
@@ -2716,7 +2803,7 @@ enum TupleSelector<T> {
 }
 
 impl<T> TupleSelector<T> {
-    fn from_ground_term_pattern<'a>(
+    pub fn from_ground_term_pattern<'a>(
         term_pattern: &GroundTermPattern,
         variables: &mut Vec<Variable>,
         dataset: &EvalDataset<'a, impl QueryableDataset<'a, InternalTerm = T>>,
@@ -2765,7 +2852,7 @@ impl<T> TupleSelector<T> {
         })
     }
 
-    fn from_named_node_pattern<'a>(
+    pub fn from_named_node_pattern<'a>(
         named_node_pattern: &NamedNodePattern,
         variables: &mut Vec<Variable>,
         dataset: &EvalDataset<'a, impl QueryableDataset<'a, InternalTerm = T>>,
@@ -2840,7 +2927,7 @@ impl<T: Clone> Clone for TupleSelector<T> {
 }
 
 #[cfg(feature = "sparql-12")]
-struct TripleTupleSelector<T> {
+pub struct TripleTupleSelector<T> {
     subject: TupleSelector<T>,
     predicate: TupleSelector<T>,
     object: TupleSelector<T>,

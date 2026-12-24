@@ -6,6 +6,7 @@
 
 mod aggregate;
 mod bnode_scope;
+mod counting;
 mod dataset;
 mod error;
 mod eval;
@@ -20,7 +21,9 @@ mod update;
 use crate::bnode_scope::scope_blank_node_labels;
 #[cfg(feature = "sparql-12")]
 pub use crate::dataset::ExpressionTriple;
-pub use crate::dataset::{ExpressionTerm, InternalQuad, InternalTriple, QueryableDataset};
+pub use crate::dataset::{
+    ExpressionTerm, InternalQuad, InternalTriple, QuadPlace, QueryableDataset,
+};
 pub use crate::error::QueryEvaluationError;
 pub use crate::eval::CancellationToken;
 use crate::eval::{EvalNodeWithStats, SimpleEvaluator, Timer};

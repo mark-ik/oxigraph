@@ -17,7 +17,7 @@ use sparopt::QuadsEstimate;
 use std::convert::Infallible;
 use std::error::Error;
 use std::hash::{Hash, Hasher};
-use std::iter::empty;
+use std::iter::{Empty, empty};
 use std::mem::discriminant;
 
 /// A [RDF dataset](https://www.w3.org/TR/sparql11-query/#rdfDataset) that can be queried using SPARQL
@@ -138,6 +138,36 @@ pub trait QueryableDataset<'a>: Sized + 'a {
     ) -> Option<QuadsEstimate> {
         let _: (_, _, _, _) = (subject, predicate, object, graph_name);
         None
+    }
+
+    /// Counts the quads that [`internal_quads_for_pattern`](Self::internal_quads_for_pattern) returns for the same pattern.
+    ///
+    /// `None` if there is no faster way than to go through them.
+    fn count_internal_quads(
+        &self,
+        subject: Option<&Self::InternalTerm>,
+        predicate: Option<&Self::InternalTerm>,
+        object: Option<&Self::InternalTerm>,
+        graph_name: Option<Option<&Self::InternalTerm>>,
+    ) -> Option<Result<u64, Self::Error>> {
+        let _: (_, _, _, _) = (subject, predicate, object, graph_name);
+        None
+    }
+
+    /// Returns the different terms that the quads of a pattern have in one place, each once and with the number of these quads.
+    ///
+    /// The place is not one that the pattern sets. `None` if there is no faster way than to go through the quads.
+    fn count_internal_quads_by(
+        &self,
+        subject: Option<&Self::InternalTerm>,
+        predicate: Option<&Self::InternalTerm>,
+        object: Option<&Self::InternalTerm>,
+        graph_name: Option<Option<&Self::InternalTerm>>,
+        place: QuadPlace,
+    ) -> Option<impl Iterator<Item = Result<(Self::InternalTerm, u64), Self::Error>> + use<'a, Self>>
+    {
+        let _: (_, _, _, _, _) = (subject, predicate, object, graph_name, place);
+        None::<Empty<_>>
     }
 
     /// Builds an [`ExpressionTerm`] from an internal term
@@ -286,6 +316,15 @@ impl<'a> QueryableDataset<'a> for &'a Dataset {
     fn externalize_term(&self, term: TermCow<'a>) -> Result<Term, Infallible> {
         Ok(term.into())
     }
+}
+
+/// One of the places of a quad
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum QuadPlace {
+    Subject,
+    Predicate,
+    Object,
+    GraphName,
 }
 
 pub struct InternalQuad<T> {

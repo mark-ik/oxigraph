@@ -276,7 +276,7 @@ pub fn text_size(term: &ExpressionTerm) -> usize {
     }
 }
 
-fn to_integer(count: u64) -> Option<ExpressionTerm> {
+pub fn to_integer(count: u64) -> Option<ExpressionTerm> {
     Some(ExpressionTerm::IntegerLiteral(
         i64::try_from(count).ok()?.into(),
     ))
