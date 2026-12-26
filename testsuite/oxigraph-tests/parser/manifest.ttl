@@ -18,6 +18,7 @@
 		<#xml_lang_string_without_language>
 		<#xml_relative_base>
 		<#langtag_with_numbers_nt>
+		<#n3_subject_alone>
 		<#langtag_with_numbers_ttl>
 		<#xml_entities>
 		<#xml_nested_entities>
@@ -320,3 +321,9 @@
 	mf:name "Dot at the end of a blank node" ;
 	mf:action <bnode_trailing_dot.ttl> ;
 	mf:result <bnode_trailing_dot.nt> .
+
+<#n3_subject_alone>
+	rdf:type <https://w3c.github.io/N3/tests/test.n3#TestN3Eval> ;
+	mf:name "A statement with only a subject does not change the subject around its formula" ;
+	mf:action <n3_subject_alone.n3> ;
+	mf:result <n3_subject_alone_output.n3> .

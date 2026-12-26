@@ -1006,9 +1006,8 @@ impl RuleRecognizer for N3Recognizer {
                     self.stack.push(N3State::Path);
                 }
                 N3State::TriplesMiddle => {
-                    if matches!(token, N3Token::Punctuation("." | "]" | "}" | ")")) {
-                    } else {
-                        self.stack.push(N3State::TriplesEnd);
+                    self.stack.push(N3State::TriplesEnd);
+                    if !matches!(token, N3Token::Punctuation("." | "]" | "}" | ")")) {
                         self.stack.push(N3State::PredicateObjectList);
                     }
                 }

@@ -1,0 +1,6 @@
+@prefix ex: <http://example.com/> .
+
+[ ex:p "alone" ] .
+ex:s1 ex:says { [ ex:p "in a formula" ] . } , { ex:alone } , ex:o .
+ex:s2 ex:says { ex:alone . ( ex:item ) . ex:s ex:p { ex:alone . } } .
+{ ex:alone . } ex:p ex:o .
