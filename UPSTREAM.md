@@ -130,6 +130,7 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 50243669 | 9da8d305 | RDF/XML: no invented namespace for the name of a type such as `1Class`. |
 | 5191710b | none | RDF 1.2: a triple term and a reified triple can have a long string, as in `<<( :a :b """c""" )>>`. |
 | a32d1cbe | none | RDF 1.2: a graph can end with a reified triple alone, as in `:g { << :a :b :c >> }`. |
+| 2553580a | none | RDF/XML: the reader of a part of a file can know the `rdf:ID`s of the parts before it. |
 
 ## Re-expressed fixes
 
