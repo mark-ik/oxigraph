@@ -402,13 +402,16 @@ impl JsonLdContextProcessor {
                         }
                         // 5.7.3) and 5.7.4)
                         JsonNode::String(value) => {
-                            result.base_iri = self
-                                .resolve_iri(
-                                    &value,
-                                    result.base_iri.as_ref(),
-                                    JsonLdErrorCode::InvalidBaseIri,
-                                )
-                                .ok();
+                            match self.resolve_iri(
+                                &value,
+                                result.base_iri.as_ref(),
+                                JsonLdErrorCode::InvalidBaseIri,
+                            ) {
+                                Ok(base_iri) => result.base_iri = Some(base_iri),
+                                // W3C's test li12 has an IRI with wrong characters, which is no base
+                                Err(_) if has_scheme(&value) => result.base_iri = None,
+                                Err(e) => errors.push(e),
+                            }
                         }
                         _ => errors.push(JsonLdSyntaxError::msg_and_code(
                             "@base value must be a string",
@@ -436,7 +439,9 @@ impl JsonLdContextProcessor {
                                 &mut HashMap::new(),
                                 errors,
                             )
-                            .filter(|iri| !has_keyword_form(iri))
+                            .filter(|iri| {
+                                !has_keyword_form(iri) && (self.lenient || has_scheme(iri))
+                            })
                         {
                             result.vocabulary_mapping = Some(vocab.into());
                         } else {
@@ -1558,6 +1563,13 @@ impl JsonLdContextProcessor {
         self.context_cache.insert_loaded(url, &loaded_context, self);
         Ok(loaded_context)
     }
+}
+
+/// Whether the value is an IRI or the name of a blank node, and not a relative IRI
+fn has_scheme(value: &str) -> bool {
+    value
+        .split_once(':')
+        .is_some_and(|(scheme, _)| !scheme.contains(['/', '?', '#']))
 }
 
 pub fn has_keyword_form(value: &str) -> bool {
