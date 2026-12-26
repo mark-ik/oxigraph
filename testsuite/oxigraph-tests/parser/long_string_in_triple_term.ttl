@@ -1,0 +1,4 @@
+@prefix ex: <http://example.com/> .
+
+ex:s ex:p <<( ex:a ex:b """a "long" string""" )>> , <<( ex:a ex:b '''it's long'''@en )>> .
+<< ex:a ex:b """5"""^^ex:d ~ ex:r >> ex:p ex:o .

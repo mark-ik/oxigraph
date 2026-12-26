@@ -19,6 +19,7 @@
 		<#xml_relative_base>
 		<#langtag_with_numbers_nt>
 		<#n3_subject_alone>
+		<#long_string_in_triple_term>
 		<#langtag_with_numbers_ttl>
 		<#xml_entities>
 		<#xml_nested_entities>
@@ -327,3 +328,9 @@
 	mf:name "A statement with only a subject does not change the subject around its formula" ;
 	mf:action <n3_subject_alone.n3> ;
 	mf:result <n3_subject_alone_output.n3> .
+
+<#long_string_in_triple_term>
+	rdf:type rdft:TestTurtleEval ;
+	mf:name "Long strings in triple terms and reified triples" ;
+	mf:action <long_string_in_triple_term.ttl> ;
+	mf:result <long_string_in_triple_term.nt> .

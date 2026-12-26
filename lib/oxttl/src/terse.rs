@@ -1115,7 +1115,7 @@ impl RuleRecognizer for TriGRecognizer {
                         self.cur_object.push(BlankNode::new_unchecked(label).into());
                         self
                     }
-                    N3Token::String(value) => {
+                    N3Token::String(value) | N3Token::LongString(value) => {
                         self.stack
                             .push(TriGState::LiteralPossibleSuffix { value, emit: false });
                         self
