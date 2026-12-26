@@ -124,6 +124,10 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | ec9616b3 | c38e710f | Parallel parsers of N-Triples and N-Quads share their blank nodes. |
 | ded97afa | none | A test of OPTIONAL accepts the hash join that this branch chooses. |
 | 91c89602 | 486233b6 (re-expressed) | `rdf:langString` without a language is an error in every reader, see below. |
+| f530cd3b | none | Filters that name a value or compare two of them are look-ups and joins, see below. |
+| c80e6496 | 619569d8 (re-expressed) | Turtle, TriG and N3: after an error in a graph, what follows stays in this graph. |
+| bcba8a2e | none | N3: a statement with only a subject, as in `{ :a . }`, gave the one around it a wrong subject. |
+| 50243669 | 9da8d305 | RDF/XML: no invented namespace for the name of a type such as `1Class`. |
 
 ## Re-expressed fixes
 
@@ -211,6 +215,21 @@ has the quads with the same predicate next to each other.
 - `lib/spareval/tests/counting.rs` compares the solutions with those of a dataset that can't
   count, and checks which queries read no quad.
 
+**Equal values.** `?s a ?t FILTER(?t = :Person)` read the type of everything, and two patterns that
+only `FILTER(?a = ?b)` connects were compared each with each.
+
+- `known_values.rs` of `sparopt` finds the conditions that tell the value of a variable of a quad
+  pattern or a path: a constant, one of several with `IN`, or something that is computed from what is
+  known before. `lookup.rs` of `spareval` reads only what has this value.
+- `1`, `01`, `1.0` and `1e0` are equal, and so are two texts of the same moment. Where several terms can
+  be equal to a value, they are found by a hash of the value (`values.rs`). The filter still decides.
+- Two patterns that `=` or `sameTerm` connects are joined by the values, also if these are computed, as in
+  `LCASE(?a) = LCASE(?b)`. The planner sees them as connected and takes a hash join
+  (`equal_values` of `JoinAlgorithm` and `LeftJoinAlgorithm`) or a for loop (`lookup_join.rs`).
+- A condition with `RAND`, `UUID`, `BNODE`, `EXISTS` or a function of the host is only a filter, as before.
+- `lib/spareval/tests/equal_values.rs` compares the solutions with those of a filter that tells nothing,
+  over terms that are equal without being the same, and says how many quads a query reads.
+
 **The text of a query.** `(?a + ?b) * ?c` was written as `?a + ?b * ?c`. A filter could end up in
 the group around its own, the DISTINCT, LIMIT and OFFSET of a nested SELECT were taken for those of
 the outer one, and WITH was written as USING, which hides the named graphs.
@@ -246,11 +265,12 @@ that this branch had is in the table above. The rest was left out for a reason:
 | 460f8c5b | 035b0ae3 returns the errors in EXISTS already. |
 | b0be18d3 | The estimates of this branch count the graphs of a graph variable already. |
 | 1d8325a5, 90fa7463, a8b18012 | Errors of main that this branch does not have. |
-| 619569d8 | Recovery inside of a formula of N3. |
 | 0742adaf | COPY, MOVE and ADD as operations of their own: another `GraphUpdateOperation`. |
 | 3439d992, 229581b7 | They change signatures. |
 | de12dae9 | The text of a DESCRIBE, which SPARQL doesn't define. |
-| 8ee0d5fe, 4d1ba379 | Joins through `sameTerm`: speed, for the planner of 0.6. |
+| 8ee0d5fe, 4d1ba379 | Joins through `sameTerm`, for the planner of 0.6: f530cd3b has them and those through `=`. |
+| 4f4577c1 | 3b25ce1a reads a repeated graph once already. |
+| cd1a64e5, 973db38e, 1463ac40, b6ed248c, a62bba74 | `spargeo`, which the family does not use. |
 
 ## Moving the fork
 
