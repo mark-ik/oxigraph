@@ -23,6 +23,8 @@
     :results_xml_trailing_boolean
     :results_xml_truncated_solutions
     :results_xml_unclosed_sparql_solutions
+    :results_json_lang_string_without_language
+    :results_xml_lang_string_without_language
     :results_xml_trailing_solutions
     :late_head
     ) .
@@ -91,6 +93,14 @@
 :results_xml_trailing_solutions rdf:type ox:NegativeXmlResultsSyntaxTest ;
     mf:name "Solutions reject trailing XML content" ;
     mf:action <trailing_solutions.srx> .
+
+:results_json_lang_string_without_language rdf:type ox:NegativeJsonResultsSyntaxTest ;
+    mf:name "A literal with the datatype rdf:langString needs a language in JSON" ;
+    mf:action <lang_string_without_language.srj> .
+
+:results_xml_lang_string_without_language rdf:type ox:NegativeXmlResultsSyntaxTest ;
+    mf:name "A literal with the datatype rdf:langString needs a language in XML" ;
+    mf:action <lang_string_without_language.srx> .
 
 :late_head rdf:type ox:PositiveJsonResultsSyntaxTest ;
     mf:name "head after the list of results" ;

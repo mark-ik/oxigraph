@@ -2647,7 +2647,7 @@ parser! {
             FunctionCall()
 
         rule RDFLiteral() -> Literal =
-            value:String() _ "^^" _ datatype:iri() { Literal::new_typed_literal(value, datatype) } /
+            value:String() _ "^^" _ datatype:iri() {? Literal::try_new_typed_literal(value, datatype).map_err(|_| "a datatype that doesn't need a language tag") } /
             value:String() _ language_and_direction:LANGDIR() {?
                 let (language, direction) = language_and_direction;
                 #[cfg(feature = "sparql-12")]

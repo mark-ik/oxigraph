@@ -1518,7 +1518,7 @@ impl JsonLdToRdfConverter {
                         Literal::new_language_tagged_literal(value, &language).ok()?
                     }
                 } else if let Some(datatype) = r#type {
-                    Literal::new_typed_literal(value, datatype)
+                    self.new_typed_literal(value, datatype)?
                 } else {
                     Literal::new_simple_literal(value)
                 }
@@ -1533,26 +1533,31 @@ impl JsonLdToRdfConverter {
                 )
                 .unwrap_or(RdfJsonNumber::Double(value));
                 match value {
-                    RdfJsonNumber::Integer(value) => Literal::new_typed_literal(
-                        value,
-                        r#type.unwrap_or_else(|| xsd::INTEGER.into()),
-                    ),
-                    RdfJsonNumber::Double(value) => Literal::new_typed_literal(
-                        value,
-                        r#type.unwrap_or_else(|| xsd::DOUBLE.into()),
-                    ),
+                    RdfJsonNumber::Integer(value) => self
+                        .new_typed_literal(value, r#type.unwrap_or_else(|| xsd::INTEGER.into()))?,
+                    RdfJsonNumber::Double(value) => {
+                        self.new_typed_literal(value, r#type.unwrap_or_else(|| xsd::DOUBLE.into()))?
+                    }
                 }
             }
             JsonLdValue::Boolean(value) => {
                 if language.is_some() {
                     return None; // Expansion already returns an error
                 }
-                Literal::new_typed_literal(
-                    if value { "true" } else { "false" },
+                self.new_typed_literal(
+                    if value { "true" } else { "false" }.into(),
                     r#type.unwrap_or_else(|| xsd::BOOLEAN.into()),
-                )
+                )?
             }
         })
+    }
+
+    fn new_typed_literal(&self, value: String, datatype: NamedNode) -> Option<Literal> {
+        if self.lenient {
+            Some(Literal::new_typed_literal(value, datatype))
+        } else {
+            Literal::try_new_typed_literal(value, datatype).ok()
+        }
     }
 
     fn convert_json(value: Vec<JsonEvent<'static>>) -> Literal {

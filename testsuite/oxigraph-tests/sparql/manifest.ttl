@@ -69,6 +69,8 @@
     :merged_default_graph_update
     :count_skips_errors
     :duration_date_arithmetic
+    :lang_string_without_language
+    :strdt_lang_string
     ) .
 
 :eq_dirLangString rdf:type mf:QueryEvaluationTest ;
@@ -246,6 +248,15 @@
     mf:name "ASK query with a join where left arg is empty and right arg is an error" ;
     mf:action [ qt:query <ask_join_error_right.rq> ] ;
     mf:result  <false.srx> .
+
+:lang_string_without_language rdf:type mf:NegativeSyntaxTest ;
+    mf:name "A literal with the datatype rdf:langString needs a language" ;
+    mf:action <lang_string_without_language.rq> .
+
+:strdt_lang_string rdf:type mf:QueryEvaluationTest ;
+    mf:name "STRDT with rdf:langString is an error" ;
+    mf:action [ qt:query <strdt_lang_string.rq> ] ;
+    mf:result <true.srx> .
 
 :duplicated_values_var rdf:type mf:NegativeSyntaxTest ;
     mf:name "Duplicated variable in a VALUES clause" ;

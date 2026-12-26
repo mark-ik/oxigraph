@@ -385,7 +385,9 @@ fn read_literal(s: &str) -> Result<(Literal, &str), TermParseError> {
                         ))
                     } else if let Some(remain) = remain.strip_prefix("^^") {
                         let (datatype, remain) = read_named_node(remain)?;
-                        Ok((Literal::new_typed_literal(value, datatype), remain))
+                        let literal = Literal::try_new_typed_literal(value, datatype)
+                            .map_err(|e| TermParseError::msg(e.to_string()))?;
+                        Ok((literal, remain))
                     } else {
                         Ok((Literal::new_simple_literal(value), remain))
                     };

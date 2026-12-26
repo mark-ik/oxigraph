@@ -74,6 +74,26 @@ impl Literal {
         })
     }
 
+    /// Same as [`new_typed_literal`](Self::new_typed_literal) for untrusted data.
+    ///
+    /// Returns an error for `rdf:langString` and, with the `rdf-12` feature, `rdf:dirLangString`:
+    /// these literals have a language, and without one N-Triples can't be read back.
+    #[inline]
+    pub fn try_new_typed_literal(
+        value: impl Into<String>,
+        datatype: impl Into<NamedNode>,
+    ) -> Result<Self, MalformedLangStringLiteral> {
+        let datatype = datatype.into();
+        if datatype == rdf::LANG_STRING {
+            return Err(MalformedLangStringLiteral);
+        }
+        #[cfg(feature = "rdf-12")]
+        if datatype == rdf::DIR_LANG_STRING {
+            return Err(MalformedLangStringLiteral);
+        }
+        Ok(Self::new_typed_literal(value, datatype))
+    }
+
     /// Builds an RDF [language-tagged string](https://www.w3.org/TR/rdf11-concepts/#dfn-language-tagged-string).
     #[inline]
     pub fn new_language_tagged_literal(
@@ -935,15 +955,18 @@ impl<'de> Deserialize<'de> for Literal {
             }
             Literal::new_language_tagged_literal(value, language).map_err(de::Error::custom)
         } else if let Some(datatype) = datatype {
-            Ok(Literal::new_typed_literal(
-                value,
-                NamedNode::new(datatype).map_err(de::Error::custom)?,
-            ))
+            let datatype = NamedNode::new(datatype).map_err(de::Error::custom)?;
+            Literal::try_new_typed_literal(value, datatype).map_err(de::Error::custom)
         } else {
             Ok(Literal::new_simple_literal(value))
         }
     }
 }
+
+/// Error returned by [`Literal::try_new_typed_literal`] for `rdf:langString` and `rdf:dirLangString`.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("rdf:langString and rdf:dirLangString literals must have a language tag")]
+pub struct MalformedLangStringLiteral;
 
 #[cfg(test)]
 mod tests {
@@ -966,6 +989,17 @@ mod tests {
         assert_eq!(
             LiteralRef::new_simple_literal("foo"),
             LiteralRef::new_typed_literal("foo", xsd::STRING)
+        );
+    }
+
+    #[test]
+    fn typed_literal_requires_language_tag() {
+        Literal::try_new_typed_literal("foo", rdf::LANG_STRING).unwrap_err();
+        #[cfg(feature = "rdf-12")]
+        Literal::try_new_typed_literal("foo", rdf::DIR_LANG_STRING).unwrap_err();
+        assert_eq!(
+            Literal::try_new_typed_literal("foo", xsd::STRING).unwrap(),
+            Literal::new_simple_literal("foo")
         );
     }
 

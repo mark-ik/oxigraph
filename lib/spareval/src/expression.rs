@@ -1261,7 +1261,8 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                     let ExpressionTerm::NamedNode(datatype) = datatype(tuple)? else {
                         return None;
                     };
-                    Some(Term::from(Literal::new_typed_literal(value, datatype)).into())
+                    let literal = Literal::try_new_typed_literal(value, datatype).ok()?;
+                    Some(Term::from(literal).into())
                 })
             }
 

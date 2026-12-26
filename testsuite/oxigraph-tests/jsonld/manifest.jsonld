@@ -114,6 +114,20 @@
       "expect": "default_language_and_type_mapping.nq"
     },
     {
+      "@id": "#explicit_lang_string_datatype",
+      "@type": "https://github.com/oxigraph/oxigraph/tests#TestUncheckedJsonLd",
+      "name": "Preserve explicitly typed literals with reserved language string datatypes",
+      "input": "explicit_lang_string_datatype.jsonld",
+      "expect": "explicit_lang_string_datatype_output.nq"
+    },
+    {
+      "@id": "#lang_string_without_language",
+      "@type": [ "jld:PositiveEvaluationTest", "jld:ToRDFTest" ],
+      "name": "Values with a reserved language string datatype and no language are dropped",
+      "input": "explicit_lang_string_datatype.jsonld",
+      "expect": "lang_string_without_language.nq"
+    },
+    {
       "@id": "#prefix_scheme_collision",
       "@type": ["jld:PositiveEvaluationTest", "jld:FromRDFTest"],
       "name": "Preserve absolute IRIs and prefix mappings when prefix names match IRI schemes",

@@ -15,6 +15,7 @@
 		<#language_normalization_xml>
 		<#xml_empty_lang>
 		<#xml_empty_dir>
+		<#xml_lang_string_without_language>
 		<#xml_relative_base>
 		<#langtag_with_numbers_nt>
 		<#langtag_with_numbers_ttl>
@@ -271,6 +272,11 @@
 	rdf:type rdft:TestXMLNegativeSyntax ;
 	mf:name "rdf:parseType on a typed node element without rdf:RDF" ;
 	mf:action <xml_node_element_with_parse_type.rdf> .
+
+<#xml_lang_string_without_language>
+	rdf:type rdft:TestXMLNegativeSyntax ;
+	mf:name "a literal with the datatype rdf:langString needs a language" ;
+	mf:action <xml_lang_string_without_language.rdf> .
 
 <#xml_unclosed_description>
 	rdf:type rdft:TestXMLNegativeSyntax ;

@@ -20,7 +20,7 @@ pub use crate::dataset::Dataset;
 pub use crate::graph::Graph;
 #[cfg(feature = "rdf-12")]
 pub use crate::literal::BaseDirection;
-pub use crate::literal::{Literal, LiteralRef};
+pub use crate::literal::{Literal, LiteralRef, MalformedLangStringLiteral};
 pub use crate::named_node::{NamedNode, NamedNodeRef};
 pub use crate::parser::TermParseError;
 pub use crate::triple::{

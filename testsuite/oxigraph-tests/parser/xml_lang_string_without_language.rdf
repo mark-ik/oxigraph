@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="http://example.com/">
+  <rdf:Description rdf:about="http://example.com/s">
+    <ex:p rdf:datatype="http://www.w3.org/1999/02/22-rdf-syntax-ns#langString">text</ex:p>
+  </rdf:Description>
+</rdf:RDF>

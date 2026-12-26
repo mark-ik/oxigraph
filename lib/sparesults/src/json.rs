@@ -931,6 +931,58 @@ enum TermType {
 }
 
 impl JsonInnerTermReader {
+    /// Not in `read_event` because that one calls itself for each nested triple term
+    fn read_literal(&mut self) -> Result<Literal, QueryResultsSyntaxError> {
+        let value = self.value.take().ok_or_else(|| {
+            QueryResultsSyntaxError::msg("literal serialization must have a 'value' key")
+        })?;
+        let Some(lang) = self.lang.take() else {
+            #[cfg(feature = "sparql-12")]
+            if self.direction.take().is_some() {
+                return Err(QueryResultsSyntaxError::msg(
+                    "its:dir can only be present alongside xml:lang",
+                ));
+            }
+            return if let Some(datatype) = self.datatype.take() {
+                Literal::try_new_typed_literal(value, datatype)
+                    .map_err(|e| QueryResultsSyntaxError::msg(e.to_string()))
+            } else {
+                Ok(Literal::new_simple_literal(value))
+            };
+        };
+        let invalid_lang =
+            |e| QueryResultsSyntaxError::msg(format!("Invalid xml:lang value '{lang}': {e}"));
+        #[cfg(feature = "sparql-12")]
+        if let Some(direction) = self.direction.take() {
+            if let Some(datatype) = &self.datatype {
+                if datatype.as_ref() != rdf::DIR_LANG_STRING {
+                    return Err(QueryResultsSyntaxError::msg(format!(
+                        "xml:lang value '{lang}' and its:dir value '{direction}' provided with the datatype {datatype}"
+                    )));
+                }
+            }
+            let direction = match direction.as_str() {
+                "ltr" => BaseDirection::Ltr,
+                "rtl" => BaseDirection::Rtl,
+                _ => {
+                    return Err(QueryResultsSyntaxError::msg(format!(
+                        "Invalid its:dir value '{direction}', expecting 'ltr' or 'rtl'"
+                    )));
+                }
+            };
+            return Literal::new_directional_language_tagged_literal(value, &lang, direction)
+                .map_err(invalid_lang);
+        }
+        if let Some(datatype) = &self.datatype {
+            if datatype.as_ref() != rdf::LANG_STRING {
+                return Err(QueryResultsSyntaxError::msg(format!(
+                    "xml:lang value '{lang}' provided with the datatype {datatype}"
+                )));
+            }
+        }
+        Literal::new_language_tagged_literal(value, &lang).map_err(invalid_lang)
+    }
+
     fn read_event(
         &mut self,
         event: JsonEvent<'_>,
@@ -991,63 +1043,7 @@ impl JsonInnerTermReader {
                             })?
                             .into(),
                         )),
-                        Some(TermType::Literal) => {
-                            let value = self.value.take().ok_or_else(|| {
-                                QueryResultsSyntaxError::msg(
-                                    "literal serialization must have a 'value' key",
-                                )
-                            })?;
-                            Ok(Some(if let Some(lang) = self.lang.take() {
-                                #[cfg(feature = "sparql-12")]
-                                if let Some(direction) = self.direction.take() {
-                                    if let Some(datatype) = &self.datatype {
-                                        if datatype.as_ref() != rdf::DIR_LANG_STRING {
-                                            return Err(QueryResultsSyntaxError::msg(format!(
-                                                "xml:lang value '{lang}' and its:dir value '{direction}' provided with the datatype {datatype}"
-                                            )));
-                                        }
-                                    }
-                                    return Ok(Some(Literal::new_directional_language_tagged_literal(
-                                        value,
-                                        &lang,
-                                        match direction.as_str() {
-                                            "ltr" => BaseDirection::Ltr,
-                                            "rtl" => BaseDirection::Rtl,
-                                            _ => return Err(QueryResultsSyntaxError::msg(format!(
-                                                "Invalid its:dir value '{direction}', expecting 'ltr' or 'rtl'"
-                                            )))
-                                        }
-                                    ).map_err(|e| {
-                                        QueryResultsSyntaxError::msg(format!(
-                                            "Invalid xml:lang value '{lang}': {e}"
-                                        ))
-                                    })?.into()))
-                                }
-                                if let Some(datatype) = &self.datatype {
-                                    if datatype.as_ref() != rdf::LANG_STRING {
-                                        return Err(QueryResultsSyntaxError::msg(format!(
-                                            "xml:lang value '{lang}' provided with the datatype {datatype}"
-                                        )));
-                                    }
-                                }
-                                Literal::new_language_tagged_literal(value, &lang)
-                                    .map_err(|e| {
-                                        QueryResultsSyntaxError::msg(format!(
-                                            "Invalid xml:lang value '{lang}': {e}"
-                                        ))
-                                    })?
-                            } else {
-                                #[cfg(feature = "sparql-12")]
-                                if self.direction.take().is_some() {
-                                    return Err(QueryResultsSyntaxError::msg("its:dir can only be present alongside xml:lang"))
-                                }
-                                if let Some(datatype) = self.datatype.take() {
-                                    Literal::new_typed_literal(value, datatype)
-                                } else {
-                                    Literal::new_simple_literal(value)
-                                }
-                            }.into()))
-                        }
+                        Some(TermType::Literal) => Ok(Some(self.read_literal()?.into())),
                         #[cfg(feature = "sparql-12")]
                         Some(TermType::Triple) => Ok(Some(
                             Triple::new(
