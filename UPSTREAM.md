@@ -131,6 +131,9 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 5191710b | none | RDF 1.2: a triple term and a reified triple can have a long string, as in `<<( :a :b """c""" )>>`. |
 | a32d1cbe | none | RDF 1.2: a graph can end with a reified triple alone, as in `:g { << :a :b :c >> }`. |
 | 2553580a | none | RDF/XML: the reader of a part of a file can know the `rdf:ID`s of the parts before it. |
+| 4545aed8 | none | JSON-LD: a remote context that names one that can't be loaded is an error, and not a crash. |
+| 8ea4af9d | none | JSON-LD: `JsonLdContextCache`, remote contexts that several parsers load and process once. |
+| 633907a1 | none | SPARQL: the longest token is taken, so `?a<?b&&?c>?d` has an IRI in it (W3C's syn-bad-26). |
 
 ## Re-expressed fixes
 
