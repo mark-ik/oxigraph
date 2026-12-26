@@ -195,6 +195,35 @@ mod tests {
     }
 
     #[test]
+    fn each_kind_of_work_counts() {
+        let remote = |url: &str| match url {
+            "large" => format!(r#"{{"@vocab": "http://v/{}"}}"#, "a".repeat(1 << 11)),
+            _ => "{}".into(),
+        };
+        let protected = r#"{"@protected": true, "a": "http://v/a", "b": "http://v/b"}"#;
+        for (context, work) in [
+            // Each context and each definition
+            (format!("[{protected}, {{}}]"), 1 + 2 + 1),
+            // Looking whether each definition around it is protected
+            (
+                format!(r#"{protected}, "b": {{"@context": null}}"#),
+                1 + 2 + 1 + 2,
+            ),
+            // The length of a remote one, each time
+            (list(r#""http://c/large""#, 1), 1 + 8 + 1),
+            (list(r#""http://c/large""#, 2), 2 * (1 + 8 + 1)),
+            // Looking for what the same remote ones have given before
+            (list(r#""http://c/empty""#, 31), 31 * 2),
+            (list(r#""http://c/empty""#, 64), 64 * 2 + 32 + 2),
+        ] {
+            let budget = Arc::new(AtomicUsize::new(1_000));
+            let parser = JsonLdParser::new().with_context_budget(Arc::clone(&budget));
+            read(parser, &context, remote);
+            assert_eq!(1_000 - budget.load(Ordering::Relaxed), work, "{context}");
+        }
+    }
+
+    #[test]
     fn copies_of_a_context_count() {
         let terms = (0..320)
             .map(|term| format!(r#""t{term}": "http://v/{term}""#))
