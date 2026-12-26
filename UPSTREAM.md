@@ -100,6 +100,30 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 9dd52a0f | none | A duration that ends with its `T` is an error. |
 | bd23ab1c | none | The first node of a path such as `:p*` or `^:p` can be a literal. |
 | adf78c8a | none | The planner knows that a SERVICE gets no value from the outer pattern. |
+| 2627a11b | 7c34c2e0 | RDF/XML: the value of an entity can name an entity that is declared later. |
+| 68510a12 | 8f93808d | RDF/XML: `xml:lang=""` means no language. |
+| c49f35cc | c14ea928 | RDF/XML: a relative `xml:base` is resolved against the one of its parent. |
+| 9f57ee2c | 57d9693c | RDF/XML: `its:dir=""`, and the inherited direction for the text of a property. |
+| 48db023c | 56f3f1d0 | RDF/XML: an error names `rdf:about`, not `rdf:resource`. |
+| b753e2c2 | 92d67d26 | RDF/XML: other attributes beside `rdf:parseType` are errors. |
+| f499056a | 693ee4e2 | RDF/XML: `rdf:resource`, `rdf:datatype` and `rdf:parseType` on a node element are errors. |
+| d05d111e | 6dc12128 | RDF/XML: an empty `rdf:parseType="Literal"` is an empty XML literal. |
+| 98a658c3 | bda21451 | RDF/XML: tests of unknown values of `rdf:parseType`. |
+| d2241e22 | a0f2b4d1 | RDF/XML: `rdf:annotation` with `rdf:annotationNodeID` is an error. |
+| 27365685 | 6901b08b | JSON-LD: an absolute IRI whose scheme is also a prefix is written so that it is read back. |
+| fe65fd11 | 70783d0d | JSON-LD: a relative IRI that looks like a term set to null. |
+| b6011d89 | 4099e2b0 | JSON-LD: whole numbers below 10^21 are `xsd:integer`. |
+| bf829bcd | 23876d8c | JSON-LD: a free-floating `@list` does not take the other properties with it. |
+| 9fd45ae7 | c122a57b | SPARQL XML results: an incomplete list of solutions is an error. |
+| 471f0f72 | 4e1d2efc | A double without a digit before its exponent is an error. |
+| d8820ea9 | 3155fb61 | `IN ()` does not need the boolean value of its left side. |
+| 5f4023ca | 4c58a12a | The same, through `isIRI` in place of `sameTerm`. |
+| e9a3d3e9 | 8fb74a66 (re-expressed) | PREFIX, BASE and VERSION between two updates, see below. |
+| 4ef078d2 | 057c5e19 | A duration can be added to a date or a time from the left too. |
+| 6c29ed7b | 83f4a05d (re-expressed) | RDFC-1.0 counts each relationship of a blank node. |
+| ec9616b3 | c38e710f | Parallel parsers of N-Triples and N-Quads share their blank nodes. |
+| ded97afa | none | A test of OPTIONAL accepts the hash join that this branch chooses. |
+| 91c89602 | 486233b6 (re-expressed) | `rdf:langString` without a language is an error in every reader, see below. |
 
 ## Re-expressed fixes
 
@@ -202,13 +226,43 @@ the outer one, and WITH was written as USING, which hides the named graphs.
 **Errors.** An error raised in an EXISTS or skipped by an OFFSET was lost, so a
 cancelled query could end like a complete one.
 
+**Updates.** A BASE can stand after each `;` of an update. `Update::operation_base_iri` returns the
+one in scope for an operation, and `Update::base_iri` is the one of the last operation. Upstream
+keeps it in the operations, which would change `GraphUpdateOperation`. An `Update` has a private
+field for it, so a program can no longer build one from its parts. None of the family did.
+
+**Text of a language.** `Literal::try_new_typed_literal` refuses `rdf:langString` and
+`rdf:dirLangString`, and every reader uses it unless it is lenient: N-Quads could not be read back
+with such a literal. Upstream made `new_typed_literal` itself fallible.
+
+## Corrections of upstream's main
+
+Upstream's main was compared with this branch up to `a0f2b4d1` (2026-12-25). What corrects an error
+that this branch had is in the table above. The rest was left out for a reason:
+
+| Upstream | Reason |
+|---|---|
+| 9f49c798 | The readers of this branch compare the length of their data with the limit, not that of the buffer. |
+| 460f8c5b | 035b0ae3 returns the errors in EXISTS already. |
+| b0be18d3 | The estimates of this branch count the graphs of a graph variable already. |
+| 1d8325a5, 90fa7463, a8b18012 | Errors of main that this branch does not have. |
+| 619569d8 | Recovery inside of a formula of N3. |
+| 0742adaf | COPY, MOVE and ADD as operations of their own: another `GraphUpdateOperation`. |
+| 3439d992, 229581b7 | They change signatures. |
+| de12dae9 | The text of a DESCRIBE, which SPARQL doesn't define. |
+| 8ee0d5fe, 4d1ba379 | Joins through `sameTerm`: speed, for the planner of 0.6. |
+
 ## Moving the fork
 
 1. Merge a new 0.5.x tag in `mark-ik/0.5`. It is not a rebase: the resolved locks
    recorded by the consumers name commits of this branch, and a rebase would remove them.
 2. Run `cargo check --workspace --all-targets`, each library crate's tests with
-   `--all-features`, and `cargo test -p oxigraph-testsuite`. A rocksdb build needs
-   `LIBCLANG_PATH` pointing at a host clang.
+   `--all-features`, `cargo test -p oxigraph --no-default-features --features rdf-12`, and
+   `cargo test -p oxigraph-testsuite`. A rocksdb build needs `LIBCLANG_PATH` pointing at a
+   host clang.
 3. Mere's conformance harness is the family's measure: its ledger rows must not move
    backwards.
-4. Update this file.
+4. Run the tests in `testsuite/oxigraph-tests` of upstream's newest main over this branch. They
+   found errors that W3C's tests don't cover. The wording of messages, the form of plans and the
+   commits left out above are known differences.
+5. Update this file.
