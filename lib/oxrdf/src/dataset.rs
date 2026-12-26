@@ -34,10 +34,10 @@ use crate::*;
 #[cfg(feature = "rdfc-10")]
 use sha2::{Digest, Sha256, Sha384};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::take;
+use std::{fmt, iter};
 
 /// An in-memory [RDF dataset](https://www.w3.org/TR/rdf11-concepts/#dfn-rdf-dataset).
 ///
@@ -955,7 +955,7 @@ impl Dataset {
     ) -> (IdentifierIssuer, String) {
         let mut issuer = issuer.clone();
         // 1)
-        let mut h_n = BTreeMap::<_, HashSet<_>>::new();
+        let mut h_n = BTreeMap::<_, Vec<_>>::new();
         // 2)
         let quads = &canonicalization_state.blank_node_to_quads_map[&identifier];
         // 3)
@@ -1112,7 +1112,7 @@ impl Dataset {
             InternedGraphName,
         ),
         issuer: &IdentifierIssuer,
-        h_n: &mut BTreeMap<String, HashSet<InternedBlankNode>>,
+        h_n: &mut BTreeMap<String, Vec<InternedBlankNode>>,
         hash_algorithm: Option<CanonicalizationHashAlgorithm>,
     ) {
         if let InternedNamedOrBlankNode::BlankNode(component) = triple.subject {
@@ -1154,7 +1154,7 @@ impl Dataset {
         ),
         issuer: &IdentifierIssuer,
         position: &str,
-        h_n: &mut BTreeMap<String, HashSet<InternedBlankNode>>,
+        h_n: &mut BTreeMap<String, Vec<InternedBlankNode>>,
         hash_algorithm: Option<CanonicalizationHashAlgorithm>,
     ) {
         if component != identifier {
@@ -1168,7 +1168,7 @@ impl Dataset {
                 hash_algorithm,
             );
             // 3.1.2)
-            h_n.entry(hash).or_default().insert(component);
+            h_n.entry(hash).or_default().push(component);
         }
     }
 
@@ -2019,21 +2019,18 @@ impl IdentifierIssuer {
     }
 }
 
-fn generate_permutations<T: Copy>(items: impl IntoIterator<Item = T>) -> Vec<Vec<T>> {
-    let mut current_output = vec![Vec::new()];
-    for (i, next) in items.into_iter().enumerate() {
-        let mut new_output = Vec::with_capacity(current_output.len() * (i + 1));
-        for mut permutation in current_output {
-            permutation.push(next);
-            for j in 0..=i {
-                let mut new_permutation = permutation.clone();
-                new_permutation.swap(i, j);
-                new_output.push(new_permutation);
-            }
-        }
-        current_output = new_output;
-    }
-    current_output
+/// The distinct permutations. A blank node is in the list once per relationship.
+fn generate_permutations<T: Copy + Ord>(mut items: Vec<T>) -> impl Iterator<Item = Vec<T>> {
+    items.sort_unstable();
+    iter::successors(Some(items), |items| {
+        let pivot = items.windows(2).rposition(|pair| pair[0] < pair[1])?;
+        // The items after the pivot are descending
+        let successor = pivot + items[pivot + 1..].partition_point(|item| *item > items[pivot]);
+        let mut next = items.clone();
+        next.swap(pivot, successor);
+        next[pivot + 1..].reverse();
+        Some(next)
+    })
 }
 
 #[cfg(feature = "rdfc-10")]
