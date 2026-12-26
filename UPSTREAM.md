@@ -134,7 +134,10 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 4545aed8 | none | JSON-LD: a remote context that names one that can't be loaded is an error, and not a crash. |
 | 8ea4af9d | none | JSON-LD: `JsonLdContextCache`, remote contexts that several parsers load and process once. |
 | 633907a1 | none | SPARQL: the longest token is taken, so `?a<?b&&?c>?d` has an IRI in it (W3C's syn-bad-26). |
-| c1aa2c1e | none | JSON-LD: a context that asks for too much work is an error, for example one that imports itself, and `JsonLdParser::with_context_budget`. |
+| c1aa2c1e, 8dd6e4fc | none | JSON-LD: a context that asks for too much work is an error, for example one that imports itself, and `JsonLdParser::with_context_budget`. |
+| 835c518b | none | JSON-LD: a relative `@vocab` or `@base` without a base IRI is an error. A `@base` with wrong characters is still ignored (99fa8846). |
+| f9033fa5 | none | JSON-LD: a context's `@protected`, its address and the right to define protected terms again are also for a term that another one names before its turn. |
+| 9692b955 | none | JSON-LD: the expansion is written anew after W3C's algorithm, see below. |
 
 ## Re-expressed fixes
 
@@ -167,6 +170,18 @@ input, so a deep one overflowed the stack, which ends the process.
 
 **Parsing time.** The arguments of SUBSTR, REGEX, REPLACE and GROUP_CONCAT were parsed
 again for each alternative of the grammar, so the time doubled at each nested level.
+
+**Expansion of JSON-LD.** `lib/oxjsonld/src/expansion.rs` is ours since 9692b955, so what upstream
+changes there has to be made again by hand. Upstream's kept what is in an object again for each
+object around it, and read some documents in another way than W3C's algorithm. The commit lists
+them, and `tests/expansion.rs` has one of each. W3C's test suites have none of them.
+
+- What stands under a key that the context doesn't know is not read (step 13.3 of the algorithm).
+- Mere compares the reader with `mere-jsonld`, which follows the text of the algorithm, over random
+  documents (`crates/graph/jsonld/tests/reader`).
+- The reader decides as it reads, so a few documents are still an error for it alone. In them a key
+  that says nothing, for example one with `{"@value": null}`, stands beside `@value`, `@list` or
+  `@graph`, or a type map has a literal with a type.
 
 **Planning.** `sparopt` can't be cancelled, and its time grew with the 4th power of the
 number of joined patterns: 255 patterns with the same subject took 33 s, and take 76 ms
