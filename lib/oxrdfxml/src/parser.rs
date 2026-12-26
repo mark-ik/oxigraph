@@ -63,6 +63,7 @@ const MAX_ENTITY_SIZE: usize = 1024 * 1024;
 pub struct RdfXmlParser {
     lenient: bool,
     base: Option<Iri<String>>,
+    known_rdf_id: HashSet<String>,
 }
 
 impl RdfXmlParser {
@@ -93,6 +94,28 @@ impl RdfXmlParser {
     pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
         self.base = Some(Iri::parse(base_iri.into())?);
         Ok(self)
+    }
+
+    /// Assumes that these IRIs are already given with `rdf:ID`, by another part of the same file.
+    ///
+    /// ```
+    /// use oxrdfxml::RdfXmlParser;
+    ///
+    /// let file = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xml:base="http://example.com/">
+    ///  <rdf:Description rdf:ID="foo"/>
+    /// </rdf:RDF>"#;
+    ///
+    /// let mut parser = RdfXmlParser::new().for_slice(file);
+    /// assert!(parser.next().is_none());
+    /// let ids = parser.into_known_ids();
+    /// assert!(ids.contains("http://example.com/#foo"));
+    /// let mut parser = RdfXmlParser::new().with_known_ids(ids).for_slice(file);
+    /// assert!(parser.next().unwrap().is_err());
+    /// ```
+    #[inline]
+    pub fn with_known_ids(mut self, ids: HashSet<String>) -> Self {
+        self.known_rdf_id = ids;
+        self
     }
 
     /// Parses a RDF/XML file from a [`Read`] implementation.
@@ -220,7 +243,7 @@ impl RdfXmlParser {
             }],
             custom_entities: EntityRegistry::default(),
             in_literal_depth: 0,
-            known_rdf_id: HashSet::new(),
+            known_rdf_id: self.known_rdf_id,
             is_end: false,
             lenient: self.lenient,
             xml_version: XmlVersion::Implicit1_0,
@@ -626,6 +649,13 @@ impl SliceRdfXmlParser<'_> {
     /// The current byte position in the input data.
     pub fn buffer_position(&self) -> u64 {
         self.parser.reader.buffer_position()
+    }
+
+    /// The IRIs that are given with `rdf:ID`. No two may be the same.
+    ///
+    /// See [`RdfXmlParser::with_known_ids`].
+    pub fn into_known_ids(self) -> HashSet<String> {
+        self.parser.known_rdf_id
     }
 
     fn parse_step(&mut self) -> Result<(), RdfXmlParseError> {
