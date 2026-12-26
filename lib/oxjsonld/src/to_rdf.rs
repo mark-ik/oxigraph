@@ -1122,7 +1122,7 @@ impl JsonLdToRdfConverter {
                             self.state
                                 .push(JsonLdToRdfState::StartObject { buffer, nesting });
                         } else {
-                            let id = self.convert_named_or_blank_node(id);
+                            let id = id.and_then(|id| self.convert_named_or_blank_node(id));
                             self.emit_quads_for_new_object(id.as_ref(), results);
                             self.state.push(JsonLdToRdfState::Object(id));
                             // Converting the events here would recurse for each nested object
@@ -1308,7 +1308,13 @@ impl JsonLdToRdfConverter {
                         nesting: 0,
                     });
                 }
-                JsonLdEvent::Value { .. } | JsonLdEvent::Json(_) => {
+                // Without a property only the nodes say something
+                JsonLdEvent::Value { .. }
+                | JsonLdEvent::Json(_)
+                | JsonLdEvent::StartList
+                | JsonLdEvent::EndList
+                | JsonLdEvent::StartSet
+                | JsonLdEvent::EndSet => {
                     self.state.push(state);
                 }
                 JsonLdEvent::EndGraph => (),
@@ -1318,10 +1324,6 @@ impl JsonLdToRdfConverter {
                 | JsonLdEvent::Id(_)
                 | JsonLdEvent::Type(_)
                 | JsonLdEvent::EndObject
-                | JsonLdEvent::StartList
-                | JsonLdEvent::EndList
-                | JsonLdEvent::StartSet
-                | JsonLdEvent::EndSet
                 | JsonLdEvent::StartIncluded
                 | JsonLdEvent::EndIncluded => unreachable!(),
             },

@@ -1035,7 +1035,7 @@ impl JsonLdContextProcessor {
                 &["@list"],
                 &["@set"],
                 &["@type"],
-                &["@type", "@set"],
+                &["@set", "@type"],
             ];
 
             // 19.1)
