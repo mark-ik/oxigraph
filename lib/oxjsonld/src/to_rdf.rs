@@ -1,5 +1,6 @@
 use crate::DEFAULT_MAX_NESTING;
 use crate::context::{JsonLdLoadDocumentOptions, JsonLdRemoteDocument, JsonLdTermDefinition};
+use crate::context_cache::JsonLdContextCache;
 use crate::error::{JsonLdParseError, JsonLdSyntaxError};
 use crate::expansion::{JsonLdEvent, JsonLdExpansionConverter, JsonLdValue};
 use crate::nesting::JsonNesting;
@@ -75,6 +76,7 @@ pub struct JsonLdParser {
     expand_context: Option<Vec<u8>>,
     rdf_direction: JsonLdRdfDirection,
     max_nesting: usize,
+    context_cache: Option<JsonLdContextCache>,
 }
 
 impl Default for JsonLdParser {
@@ -88,6 +90,7 @@ impl Default for JsonLdParser {
             expand_context: None,
             rdf_direction: JsonLdRdfDirection::default(),
             max_nesting: DEFAULT_MAX_NESTING,
+            context_cache: None,
         }
     }
 }
@@ -249,6 +252,15 @@ impl JsonLdParser {
         self
     }
 
+    /// Takes the remote contexts that are in this cache already from there, and adds the other ones.
+    ///
+    /// See [`JsonLdContextCache`] for an example.
+    #[inline]
+    pub fn with_context_cache(mut self, context_cache: JsonLdContextCache) -> Self {
+        self.context_cache = Some(context_cache);
+        self
+    }
+
     /// Parses a JSON-LD file from a [`Read`] implementation.
     ///
     /// Count the number of people:
@@ -395,6 +407,7 @@ impl JsonLdParser {
                 self.processing_mode,
                 self.expand_context,
                 self.max_nesting,
+                self.context_cache.unwrap_or_default(),
             ),
             expended_events: Vec::new(),
             to_rdf: JsonLdToRdfConverter {

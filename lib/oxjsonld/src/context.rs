@@ -1,3 +1,4 @@
+use crate::context_cache::JsonLdContextCache;
 use crate::error::{JsonLdErrorCode, JsonLdSyntaxError};
 use crate::nesting::JsonNesting;
 use crate::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet, MAX_OPEN_TERM_DEFINITIONS};
@@ -8,8 +9,8 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::slice;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 type LoadDocumentCallback = dyn Fn(
         &str,
@@ -37,8 +38,10 @@ pub struct JsonLdContext {
     pub vocabulary_mapping: Option<String>,
     pub default_language: Option<String>,
     pub default_direction: Option<&'static str>,
-    pub term_definitions: HashMap<String, JsonLdTermDefinition>,
+    pub term_definitions: Arc<HashMap<String, JsonLdTermDefinition>>,
     pub previous_context: Option<Arc<JsonLdContext>>,
+    /// The remote contexts that make this context out of an empty one, `None` if there is also something else in it
+    pub remote_contexts: Option<Vec<String>>,
 }
 
 impl JsonLdContext {
@@ -49,8 +52,9 @@ impl JsonLdContext {
             vocabulary_mapping: None,
             default_language: None,
             default_direction: None,
-            term_definitions: HashMap::new(),
+            term_definitions: Arc::default(),
             previous_context: None,
+            remote_contexts: Some(Vec::new()),
         }
     }
 }
@@ -89,7 +93,9 @@ pub struct JsonLdContextProcessor {
     pub max_nesting: usize,
     /// Number of term definitions being created, each of them being required by the previous one
     pub open_term_definitions: AtomicUsize,
-    pub remote_context_cache: Arc<Mutex<HashMap<String, (Option<Iri<String>>, JsonNode)>>>,
+    /// Number of IRIs that have been resolved against the base IRI of an active context
+    pub base_iri_uses: AtomicUsize,
+    pub context_cache: JsonLdContextCache,
     pub load_document_callback: Option<Arc<LoadDocumentCallback>>,
 }
 
@@ -161,7 +167,7 @@ impl JsonLdContextProcessor {
                 JsonNode::Null => {
                     // 5.1.1)
                     if !override_protected {
-                        for (name, def) in &active_context.term_definitions {
+                        for (name, def) in &*active_context.term_definitions {
                             if def.protected {
                                 errors.push(JsonLdSyntaxError::msg_and_code(format!("Definition of {name} will be overridden even if it's protected"), JsonLdErrorCode::InvalidContextNullification));
                             }
@@ -206,6 +212,23 @@ impl JsonLdContextProcessor {
                         ));
                         continue;
                     }
+                    // Remote contexts that follow each other from an empty context always give the same
+                    let mut all_remote_contexts = result.remote_contexts.take().filter(|_| {
+                        remote_contexts.is_empty()
+                            && validate_scoped_context
+                            && result.previous_context.is_none()
+                    });
+                    if let Some(contexts) = &mut all_remote_contexts {
+                        contexts.push(context.clone());
+                        if let Some(mut processed) = self.context_cache.processed(contexts, self) {
+                            processed.base_iri = result.base_iri.take();
+                            processed.original_base_url = result.original_base_url.take();
+                            result = processed;
+                            continue;
+                        }
+                    }
+                    let error_count = errors.len();
+                    let base_iri_uses = self.base_iri_uses.load(Ordering::Relaxed);
                     remote_contexts.push(context.clone());
                     let (loaded_context_base, loaded_context_content) =
                         match self.load_remote_context(&context) {
@@ -232,6 +255,14 @@ impl JsonLdContextProcessor {
                         Some(context),
                         "The remote context stack is invalid"
                     );
+                    result.remote_contexts = all_remote_contexts.filter(|_| {
+                        errors.len() == error_count
+                            && self.base_iri_uses.load(Ordering::Relaxed) == base_iri_uses
+                            && result.previous_context.is_none()
+                    });
+                    if result.remote_contexts.is_some() {
+                        self.context_cache.insert_processed(&result, self);
+                    }
                     continue;
                 }
                 // 5.3)
@@ -245,6 +276,7 @@ impl JsonLdContextProcessor {
                 // 5.4)
                 JsonNode::Object(context) => context,
             };
+            result.remote_contexts = None;
             // 5.5)
             if let Some(value) = context.remove("@version") {
                 // 5.5.1)
@@ -603,7 +635,7 @@ impl JsonLdContextProcessor {
             return;
         }
         // 6)
-        let previous_definition = active_context.term_definitions.remove(term);
+        let previous_definition = Arc::make_mut(&mut active_context.term_definitions).remove(term);
         let value = match value {
             // 7)
             JsonNode::Null => Cow::Owned([("@id".to_owned(), JsonNode::Null)].into()),
@@ -1283,9 +1315,7 @@ impl JsonLdContextProcessor {
             }
         }
         // 28)
-        active_context
-            .term_definitions
-            .insert(term.into(), definition);
+        Arc::make_mut(&mut active_context.term_definitions).insert(term.into(), definition);
         defined.insert(term.into(), true);
     }
 
@@ -1376,6 +1406,7 @@ impl JsonLdContextProcessor {
         }
         // 8)
         if document_relative {
+            self.base_iri_uses.fetch_add(1, Ordering::Relaxed);
             if let Some(base_iri) = &active_context.base_iri {
                 if let Ok(result) =
                     self.resolve_iri(&value, Some(base_iri), JsonLdErrorCode::InvalidBaseIri)
@@ -1429,11 +1460,9 @@ impl JsonLdContextProcessor {
         &self,
         url: &str,
     ) -> Result<(Option<Iri<String>>, JsonNode), JsonLdSyntaxError> {
-        #[expect(clippy::unwrap_in_result)]
-        let mut remote_context_cache = self.remote_context_cache.lock().unwrap();
-        if let Some(loaded_context) = remote_context_cache.get(url) {
+        if let Some(loaded_context) = self.context_cache.loaded(url, self) {
             // 5.2.4)
-            return Ok(loaded_context.clone());
+            return Ok(loaded_context);
         }
 
         // 5.2.5)
@@ -1483,8 +1512,9 @@ impl JsonLdContextProcessor {
             ));
         };
         let document_url = Iri::parse(context_document.document_url).ok();
-        remote_context_cache.insert(url.into(), (document_url.clone(), loaded_context.clone()));
-        Ok((document_url, loaded_context))
+        let loaded_context = (document_url, loaded_context);
+        self.context_cache.insert_loaded(url, &loaded_context, self);
+        Ok(loaded_context)
     }
 }
 

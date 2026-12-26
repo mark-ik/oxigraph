@@ -3,18 +3,18 @@ use crate::context::{
     JsonLdTermDefinition, JsonNode, has_keyword_form, is_keyword, json_node_from_events,
     json_slice_to_node,
 };
+use crate::context_cache::JsonLdContextCache;
 use crate::error::JsonLdErrorCode;
 use crate::profile::JsonLdProcessingMode;
 use crate::{JsonLdSyntaxError, MAX_CONTEXT_RECURSION};
 use json_event_parser::JsonEvent;
 use oxiri::{Iri, IriRef};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::error::Error;
 use std::mem::take;
 use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
 
 pub enum JsonLdEvent {
     StartObject,
@@ -255,6 +255,7 @@ impl JsonLdExpansionConverter {
         processing_mode: JsonLdProcessingMode,
         expand_context: Option<Vec<u8>>,
         max_nesting: usize,
+        context_cache: JsonLdContextCache,
     ) -> Self {
         let root_context = Arc::new(JsonLdContext::new_empty(base_url.clone()));
         Self {
@@ -277,7 +278,8 @@ impl JsonLdExpansionConverter {
                 max_context_recursion: MAX_CONTEXT_RECURSION,
                 max_nesting,
                 open_term_definitions: AtomicUsize::new(0),
-                remote_context_cache: Arc::new(Mutex::new(HashMap::new())), /* TODO: share in the parser */
+                base_iri_uses: AtomicUsize::new(0),
+                context_cache,
                 load_document_callback: None,
             },
             root_context,
