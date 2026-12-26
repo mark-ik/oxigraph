@@ -19,10 +19,14 @@ use std::str::FromStr;
 /// ```
 #[derive(Eq, PartialEq, Debug, Clone, Hash)]
 pub struct Update {
-    /// The update base IRI.
+    /// The update base IRI, the one of the last operation if a `BASE` between two operations changes it.
+    ///
+    /// Use [`operation_base_iri`](Self::operation_base_iri) to evaluate an operation.
     pub base_iri: Option<Iri<String>>,
     /// The [update operations](https://www.w3.org/TR/sparql11-update/#formalModelGraphUpdate).
     pub operations: Vec<GraphUpdateOperation>,
+    /// Empty if `base_iri` is the one of all the operations.
+    pub(crate) operation_base_iris: Vec<Option<Iri<String>>>,
 }
 
 impl Update {
@@ -41,6 +45,25 @@ impl Update {
         parser.parse_update(update)
     }
 
+    /// The base IRI in scope for the operation at the given position in `operations`.
+    ///
+    /// ```
+    /// use spargebra::SparqlParser;
+    ///
+    /// let update = SparqlParser::new().parse_update(
+    ///     "BASE <http://example.com/a/> CLEAR ALL ; BASE <http://example.com/b/> CLEAR ALL",
+    /// )?;
+    /// assert_eq!(update.operation_base_iri(0).unwrap().as_str(), "http://example.com/a/");
+    /// assert_eq!(update.operation_base_iri(1).unwrap().as_str(), "http://example.com/b/");
+    /// # Ok::<_, spargebra::SparqlSyntaxError>(())
+    /// ```
+    pub fn operation_base_iri(&self, position: usize) -> Option<&Iri<String>> {
+        self.operation_base_iris
+            .get(position)
+            .unwrap_or(&self.base_iri)
+            .as_ref()
+    }
+
     /// Formats using the [SPARQL S-Expression syntax](https://jena.apache.org/documentation/notes/sse.html).
     pub fn to_sse(&self) -> String {
         let mut buffer = String::new();
@@ -50,6 +73,20 @@ impl Update {
 
     /// Formats using the [SPARQL S-Expression syntax](https://jena.apache.org/documentation/notes/sse.html).
     fn fmt_sse(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        if !self.operation_base_iris.is_empty() {
+            f.write_str("(update")?;
+            for (op, base_iri) in self.operations.iter().zip(&self.operation_base_iris) {
+                f.write_str(" ")?;
+                if let Some(base_iri) = base_iri {
+                    write!(f, "(base <{base_iri}> ")?;
+                    op.fmt_sse(f)?;
+                    f.write_str(")")?;
+                } else {
+                    op.fmt_sse(f)?;
+                }
+            }
+            return f.write_str(")");
+        }
         if let Some(base_iri) = &self.base_iri {
             write!(f, "(base <{base_iri}> ")?;
         }
@@ -68,10 +105,21 @@ impl Update {
 
 impl fmt::Display for Update {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(base_iri) = &self.base_iri {
-            writeln!(f, "BASE <{base_iri}>")?;
+        let mut written_base_iri = None;
+        if self.operation_base_iris.is_empty() {
+            written_base_iri = self.base_iri.as_ref();
+            if let Some(base_iri) = written_base_iri {
+                writeln!(f, "BASE <{base_iri}>")?;
+            }
         }
-        for update in &self.operations {
+        for (i, update) in self.operations.iter().enumerate() {
+            let base_iri = self.operation_base_iri(i);
+            if base_iri != written_base_iri {
+                if let Some(base_iri) = base_iri {
+                    writeln!(f, "BASE <{base_iri}>")?;
+                }
+                written_base_iri = base_iri;
+            }
             writeln!(f, "{update} ;")?;
         }
         Ok(())

@@ -208,9 +208,18 @@ impl SparqlParser {
         let operations =
             parser::UpdateInit(&update, &mut state).map_err(|e| state.syntax_error(e))?;
         check_if_insert_data_are_sharing_blank_nodes(&operations)?;
+        let mut operation_base_iris = state.operation_base_iris;
+        let base_iri = operation_base_iris
+            .last()
+            .cloned()
+            .unwrap_or(state.base_iri);
+        if operation_base_iris.iter().all(|iri| *iri == base_iri) {
+            operation_base_iris.clear();
+        }
         Ok(Update {
+            base_iri,
             operations,
-            base_iri: state.base_iri,
+            operation_base_iris,
         })
     }
 }
@@ -1073,6 +1082,8 @@ enum Either<L, R> {
 
 pub struct ParserState {
     base_iri: Option<Iri<String>>,
+    /// The base IRI in scope for each of the update operations
+    operation_base_iris: Vec<Option<Iri<String>>>,
     prefixes: HashMap<String, String>,
     custom_aggregate_functions: HashSet<NamedNode>,
     used_bnodes: HashSet<BlankNode>,
@@ -1090,6 +1101,7 @@ impl ParserState {
     fn new(parser: SparqlParser) -> Self {
         Self {
             base_iri: parser.base_iri,
+            operation_base_iris: Vec::new(),
             prefixes: parser.prefixes,
             custom_aggregate_functions: parser.custom_aggregate_functions,
             used_bnodes: HashSet::new(),
@@ -1583,8 +1595,12 @@ parser! {
             i("VALUES") _ p:DataBlock() { Some(p) } /
             { None }
 
-        rule Update() -> Vec<GraphUpdateOperation> = _ Prologue() _ u:(Update_item() ** (";" _))  ( ";" _)? { u.into_iter().flatten().collect() }
-        rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() Update_clear() _ { u }
+        rule Update() -> Vec<GraphUpdateOperation> = _ Prologue() _ u:Update_items()? { u.unwrap_or_default() }
+        rule Update_items() -> Vec<GraphUpdateOperation> = u:(Update_item() ++ (";" _ Prologue() _)) ( ";" _ Prologue() _)? { u.into_iter().flatten().collect() }
+        rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() Update_clear() _ {
+            state.operation_base_iris.extend(std::iter::repeat_n(state.base_iri.clone(), u.len()));
+            u
+        }
         rule Update_clear() = {
             state.used_bnodes.clear();
             state.currently_used_bnodes.clear();

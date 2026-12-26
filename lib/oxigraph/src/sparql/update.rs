@@ -188,33 +188,33 @@ impl BoundPreparedSparqlUpdate<'_, '_> {
             UpdateTransaction::OwnedReadable(mut transaction) => {
                 ReadableUpdateEvaluator {
                     transaction: &mut transaction,
-                    base_iri: self.update.base_iri.clone(),
+                    base_iri: None,
                     query_evaluator: self.evaluator,
                     #[cfg(feature = "http-client")]
                     client: Client::new(self.http_timeout, self.http_redirection_limit),
                 }
-                .eval_all(&self.update.operations, &self.using_datasets)?;
+                .eval_all(&self.update, &self.using_datasets)?;
                 transaction.commit()?;
                 Ok(())
             }
             UpdateTransaction::BorrowedReadable(transaction) => ReadableUpdateEvaluator {
                 transaction,
-                base_iri: self.update.base_iri.clone(),
+                base_iri: None,
                 query_evaluator: self.evaluator,
                 #[cfg(feature = "http-client")]
                 client: Client::new(self.http_timeout, self.http_redirection_limit),
             }
-            .eval_all(&self.update.operations, &self.using_datasets),
+            .eval_all(&self.update, &self.using_datasets),
             UpdateTransaction::Owned(mut transaction, storage) => {
                 WriteOnlyUpdateEvaluator {
                     transaction: &mut transaction,
                     storage_for_initial_read: Some(storage),
-                    base_iri: self.update.base_iri.clone(),
+                    base_iri: None,
                     query_evaluator: self.evaluator,
                     #[cfg(feature = "http-client")]
                     client: Client::new(self.http_timeout, self.http_redirection_limit),
                 }
-                .eval_all(&self.update.operations, &self.using_datasets)?;
+                .eval_all(&self.update, &self.using_datasets)?;
                 transaction.commit()?;
                 Ok(())
             }
@@ -239,11 +239,14 @@ struct ReadableUpdateEvaluator<'a, 'b> {
 impl<'a, 'b: 'a> ReadableUpdateEvaluator<'a, 'b> {
     fn eval_all(
         &mut self,
-        updates: &[GraphUpdateOperation],
+        update: &spargebra::Update,
         using_datasets: &[Option<QueryDatasetSpecification>],
     ) -> Result<(), UpdateEvaluationError> {
-        for (update, using_dataset) in updates.iter().zip(using_datasets) {
-            self.eval(update, using_dataset)?;
+        for (i, (operation, using_dataset)) in
+            update.operations.iter().zip(using_datasets).enumerate()
+        {
+            self.base_iri = update.operation_base_iri(i).cloned();
+            self.eval(operation, using_dataset)?;
         }
         Ok(())
     }
@@ -468,11 +471,14 @@ struct WriteOnlyUpdateEvaluator<'a, 'b> {
 impl WriteOnlyUpdateEvaluator<'_, '_> {
     fn eval_all(
         &mut self,
-        updates: &[GraphUpdateOperation],
+        update: &spargebra::Update,
         using_datasets: &[Option<QueryDatasetSpecification>],
     ) -> Result<(), UpdateEvaluationError> {
-        for (update, using_dataset) in updates.iter().zip(using_datasets) {
-            self.eval(update, using_dataset)?;
+        for (i, (operation, using_dataset)) in
+            update.operations.iter().zip(using_datasets).enumerate()
+        {
+            self.base_iri = update.operation_base_iri(i).cloned();
+            self.eval(operation, using_dataset)?;
             self.storage_for_initial_read.take(); // We unset the initial reader because we have likely mutated the store state.
         }
         Ok(())
