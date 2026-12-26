@@ -128,6 +128,8 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | c80e6496 | 619569d8 (re-expressed) | Turtle, TriG and N3: after an error in a graph, what follows stays in this graph. |
 | bcba8a2e | none | N3: a statement with only a subject, as in `{ :a . }`, gave the one around it a wrong subject. |
 | 50243669 | 9da8d305 | RDF/XML: no invented namespace for the name of a type such as `1Class`. |
+| 5191710b | none | RDF 1.2: a triple term and a reified triple can have a long string, as in `<<( :a :b """c""" )>>`. |
+| a32d1cbe | none | RDF 1.2: a graph can end with a reified triple alone, as in `:g { << :a :b :c >> }`. |
 
 ## Re-expressed fixes
 
