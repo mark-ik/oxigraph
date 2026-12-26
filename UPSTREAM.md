@@ -134,6 +134,7 @@ by hand where it conflicted with the 0.5 line. "none" means that the change is o
 | 4545aed8 | none | JSON-LD: a remote context that names one that can't be loaded is an error, and not a crash. |
 | 8ea4af9d | none | JSON-LD: `JsonLdContextCache`, remote contexts that several parsers load and process once. |
 | 633907a1 | none | SPARQL: the longest token is taken, so `?a<?b&&?c>?d` has an IRI in it (W3C's syn-bad-26). |
+| c1aa2c1e | none | JSON-LD: a context that asks for too much work is an error, for example one that imports itself, and `JsonLdParser::with_context_budget`. |
 
 ## Re-expressed fixes
 
