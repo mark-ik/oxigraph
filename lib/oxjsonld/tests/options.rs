@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use oxjsonld::{JsonLdParser, JsonLdProfile, JsonLdRdfDirection};
+use oxjsonld::{JsonLdParser, JsonLdProfile, JsonLdRdfDirection, JsonLdRemoteDocument};
 
 fn parse(parser: JsonLdParser, document: &str) -> Vec<String> {
     let mut quads = parser
@@ -122,4 +122,30 @@ fn expand_context() {
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn a_remote_context_can_name_a_missing_one() {
+    let document = r#"{"@context": "http://c/", "@id": "http://e/s", "name": "a"}"#;
+    let results = JsonLdParser::new()
+        .for_slice(document)
+        .with_load_document_callback(|url, _| match url {
+            "http://c/" => Ok(JsonLdRemoteDocument {
+                document: br#"{"@context": ["missing", {"name": "http://v/n"}]}"#.to_vec(),
+                document_url: url.into(),
+            }),
+            _ => Err("not there".into()),
+        })
+        .map(|quad| match quad {
+            Ok(quad) => quad.to_string(),
+            Err(error) => error.to_string(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        results,
+        [
+            "Failed to load remote context http://c/missing: not there",
+            "<http://e/s> <http://v/n> \"a\""
+        ]
+    );
 }

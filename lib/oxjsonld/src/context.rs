@@ -212,6 +212,7 @@ impl JsonLdContextProcessor {
                             Ok(r) => r,
                             Err(e) => {
                                 errors.push(e);
+                                remote_contexts.pop();
                                 continue;
                             }
                         };
