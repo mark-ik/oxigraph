@@ -104,6 +104,15 @@ pub struct JsonLdContextProcessor {
 /// Counts a term definition as being created until it gets dropped.
 struct OpenTermDefinition<'a>(&'a AtomicUsize);
 
+/// What the terms of a context share, also those that another one names before their turn
+pub struct TermDefinitions<'a> {
+    local_context: &'a HashMap<String, JsonNode>,
+    defined: HashMap<String, bool>,
+    base_url: Option<&'a Iri<String>>,
+    protected: bool,
+    override_protected: bool,
+}
+
 impl Drop for OpenTermDefinition<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
@@ -436,7 +445,6 @@ impl JsonLdContextProcessor {
                                 true,
                                 true,
                                 None,
-                                &mut HashMap::new(),
                                 errors,
                             )
                             .filter(|iri| {
@@ -537,19 +545,21 @@ impl JsonLdContextProcessor {
                     ))
                 }
             }
-            let mut defined = HashMap::new();
+            let mut definitions = TermDefinitions {
+                local_context: &context,
+                defined: HashMap::new(),
+                base_url,
+                protected,
+                override_protected,
+            };
             // The order must not change between two runs: it decides how many definitions are open at the same time
             let mut terms = context.keys().collect::<Vec<_>>();
             terms.sort_unstable();
             for term in terms {
                 self.create_term_definition(
                     &mut result,
-                    &context,
+                    &mut definitions,
                     term,
-                    &mut defined,
-                    base_url,
-                    protected,
-                    override_protected,
                     remote_contexts,
                     errors,
                 )
@@ -563,17 +573,14 @@ impl JsonLdContextProcessor {
     fn create_term_definition(
         &self,
         active_context: &mut JsonLdContext,
-        local_context: &HashMap<String, JsonNode>,
+        definitions: &mut TermDefinitions<'_>,
         term: &str,
-        defined: &mut HashMap<String, bool>,
-        base_url: Option<&Iri<String>>,
-        protected: bool,
-        override_protected: bool,
         remote_contexts: &mut Vec<String>,
         errors: &mut Vec<JsonLdSyntaxError>,
     ) {
+        let base_url = definitions.base_url;
         // 1)
-        if let Some(defined_value) = defined.get(term) {
+        if let Some(defined_value) = definitions.defined.get(term) {
             if !defined_value {
                 errors.push(JsonLdSyntaxError::msg_and_code(
                     "Cyclic IRI mapping",
@@ -607,9 +614,9 @@ impl JsonLdContextProcessor {
             );
             return;
         }
-        defined.insert(term.into(), false);
+        definitions.defined.insert(term.into(), false);
         // 3)
-        let Some(value) = local_context.get(term) else {
+        let Some(value) = definitions.local_context.get(term) else {
             unreachable!();
         };
         // 4)
@@ -698,7 +705,7 @@ impl JsonLdContextProcessor {
         let mut definition = JsonLdTermDefinition {
             iri_mapping: None,
             prefix_flag: false,
-            protected,
+            protected: definitions.protected,
             reverse_property: false,
             base_url: None,
             context: None,
@@ -742,8 +749,7 @@ impl JsonLdContextProcessor {
                 r#type.as_str().into(),
                 false,
                 true,
-                Some(local_context),
-                defined,
+                Some(definitions),
                 errors,
             ) else {
                 errors.push(JsonLdSyntaxError::msg_and_code(
@@ -817,8 +823,7 @@ impl JsonLdContextProcessor {
                 key_value.into(),
                 false,
                 true,
-                Some(local_context),
-                defined,
+                Some(definitions),
                 errors,
             ) {
                 if self.lenient && !has_keyword_form(&iri)
@@ -841,8 +846,7 @@ impl JsonLdContextProcessor {
                     key_value.into(),
                     false,
                     true,
-                    Some(local_context),
-                    defined,
+                    Some(definitions),
                     errors,
                 )
                 .map(Into::into),
@@ -891,8 +895,7 @@ impl JsonLdContextProcessor {
                         id.into(),
                         false,
                         true,
-                        Some(local_context),
-                        defined,
+                        Some(definitions),
                         errors,
                     ) else {
                         // 14.2.2)
@@ -916,15 +919,14 @@ impl JsonLdContextProcessor {
                         || term.contains('/')
                     {
                         // 14.2.4.1)
-                        defined.insert(term.into(), true);
+                        definitions.defined.insert(term.into(), true);
                         // 14.2.4.2)
                         let expended_term = self.expand_iri(
                             active_context,
                             term.into(),
                             false,
                             true,
-                            Some(local_context),
-                            defined,
+                            Some(definitions),
                             errors,
                         );
                         if expended_term.as_deref()
@@ -972,16 +974,12 @@ impl JsonLdContextProcessor {
             }
         }) {
             // 15)
-            if local_context.contains_key(prefix) {
+            if definitions.local_context.contains_key(prefix) {
                 // 15.1)
                 self.create_term_definition(
                     active_context,
-                    local_context,
+                    definitions,
                     prefix,
-                    defined,
-                    base_url,
-                    false,
-                    false,
                     remote_contexts,
                     errors,
                 )
@@ -1129,8 +1127,7 @@ impl JsonLdContextProcessor {
                 index.into(),
                 false,
                 true,
-                Some(local_context),
-                defined,
+                Some(definitions),
                 errors,
             ) else {
                 errors.push(JsonLdSyntaxError::msg_and_code(
@@ -1329,7 +1326,7 @@ impl JsonLdContextProcessor {
             ));
         }
         // 27)
-        if !override_protected {
+        if !definitions.override_protected {
             if let Some(previous_definition) = previous_definition {
                 if previous_definition.protected {
                     // 27.1)
@@ -1357,7 +1354,7 @@ impl JsonLdContextProcessor {
         }
         // 28)
         Arc::make_mut(&mut active_context.term_definitions).insert(term.into(), definition);
-        defined.insert(term.into(), true);
+        definitions.defined.insert(term.into(), true);
     }
 
     /// [IRI Expansion](https://www.w3.org/TR/json-ld-api/#iri-expansion)
@@ -1369,8 +1366,7 @@ impl JsonLdContextProcessor {
         value: Cow<'a, str>,
         document_relative: bool,
         vocab: bool,
-        local_context: Option<&HashMap<String, JsonNode>>,
-        defined: &mut HashMap<String, bool>,
+        mut definitions: Option<&mut TermDefinitions<'_>>,
         errors: &mut Vec<JsonLdSyntaxError>,
     ) -> Option<Cow<'a, str>> {
         if has_keyword_form(&value) {
@@ -1378,18 +1374,14 @@ impl JsonLdContextProcessor {
             return is_keyword(&value).then_some(value);
         }
         // 3)
-        if let Some(local_context) = local_context {
-            if local_context.contains_key(value.as_ref())
-                && defined.get(value.as_ref()) != Some(&true)
+        if let Some(definitions) = &mut definitions {
+            if definitions.local_context.contains_key(value.as_ref())
+                && definitions.defined.get(value.as_ref()) != Some(&true)
             {
                 self.create_term_definition(
                     active_context,
-                    local_context,
+                    definitions,
                     &value,
-                    defined,
-                    None,
-                    false,
-                    false,
                     &mut Vec::new(),
                     errors,
                 )
@@ -1411,16 +1403,14 @@ impl JsonLdContextProcessor {
                 return Some(value);
             }
             // 6.3)
-            if let Some(local_context) = local_context {
-                if local_context.contains_key(prefix) && defined.get(prefix) != Some(&true) {
+            if let Some(definitions) = &mut definitions {
+                if definitions.local_context.contains_key(prefix)
+                    && definitions.defined.get(prefix) != Some(&true)
+                {
                     self.create_term_definition(
                         active_context,
-                        local_context,
+                        definitions,
                         prefix,
-                        defined,
-                        None,
-                        false,
-                        false,
                         &mut Vec::new(),
                         errors,
                     )

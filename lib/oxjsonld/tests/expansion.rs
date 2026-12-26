@@ -2,7 +2,7 @@
 
 #![cfg(test)]
 
-use oxjsonld::JsonLdParser;
+use oxjsonld::{JsonLdParser, JsonLdRemoteDocument};
 use std::collections::HashMap;
 
 /// The quads, with blank nodes named in the order in which they come, or the code of the first error.
@@ -66,4 +66,64 @@ fn contexts_need_an_iri_to_begin_with() {
             r#"{"@id": "http://e/s", "http://v/a": 1}"#,
         ),
     ]);
+}
+
+#[test]
+fn terms_that_another_one_names_first() {
+    check_errors(&[(
+        r#"{"@context": [{"@protected": true, "a": "b:a", "b": "http://v/"}, {"b": "http://w/"}]}"#,
+        "protected term redefinition",
+    )]);
+    check_same(&[
+        (
+            r#"{"@context": [
+                {"@protected": true, "a": "b:a", "b": "http://v/"},
+                {"b": "http://v/", "a": "b:a"}
+            ], "a": 1}"#,
+            r#"{"http://v/a": 1}"#,
+        ),
+        // The context of a property can define protected terms again
+        (
+            r#"{
+                "@context": {
+                    "b": {"@id": "http://v/b", "@protected": true},
+                    "p": {"@id": "http://v/p", "@context": {"a": "b", "b": "http://w/b"}}
+                },
+                "p": {"a": 1}
+            }"#,
+            r#"{"http://v/p": {"http://w/b": 1}}"#,
+        ),
+    ]);
+}
+
+/// The context of `T` is relative to the one that has `T`, and `A` needs `T` before its turn.
+#[test]
+fn a_term_that_is_named_first_knows_its_context() {
+    let quads = JsonLdParser::new()
+        .for_slice(r#"{"@context": "http://d/x/main", "@type": "T", "b": 1}"#)
+        .with_load_document_callback(|url, _| {
+            let context = match url {
+                "http://d/x/main" => {
+                    r#"{"@context": {
+                        "A": {"@id": "http://v/A", "@type": "T"},
+                        "T": {"@id": "http://v/T", "@context": "scoped"}
+                    }}"#
+                }
+                "http://d/x/scoped" => r#"{"@context": {"b": "http://v/b"}}"#,
+                _ => return Err(format!("no {url}").into()),
+            };
+            Ok(JsonLdRemoteDocument {
+                document: context.into(),
+                document_url: url.into(),
+            })
+        })
+        .map(|quad| quad.unwrap().predicate.into_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        quads,
+        [
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "http://v/b"
+        ]
+    );
 }
