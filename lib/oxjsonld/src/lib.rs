@@ -6,6 +6,7 @@
 
 mod context;
 mod context_cache;
+mod context_work;
 mod error;
 mod expansion;
 mod from_rdf;

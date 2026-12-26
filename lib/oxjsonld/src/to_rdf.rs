@@ -19,6 +19,8 @@ use std::io::Read;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::str;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "async-tokio")]
 use tokio::io::AsyncRead;
 
@@ -77,6 +79,7 @@ pub struct JsonLdParser {
     rdf_direction: JsonLdRdfDirection,
     max_nesting: usize,
     context_cache: Option<JsonLdContextCache>,
+    context_budget: Option<Arc<AtomicUsize>>,
 }
 
 impl Default for JsonLdParser {
@@ -91,6 +94,7 @@ impl Default for JsonLdParser {
             rdf_direction: JsonLdRdfDirection::default(),
             max_nesting: DEFAULT_MAX_NESTING,
             context_cache: None,
+            context_budget: None,
         }
     }
 }
@@ -261,6 +265,35 @@ impl JsonLdParser {
         self
     }
 
+    /// Limits the work that all contexts of the files can ask for.
+    ///
+    /// A context is processed each time that it is used, so a small file can ask for a lot of work.
+    /// It is counted in number of term definitions. To load a remote context and to copy the definitions
+    /// of an outer one count as some of them, and one that is in the [cache](JsonLdContextCache) already
+    /// processed counts as one. `budget` is counted down, and when it is used up
+    /// the contexts fail with [`JsonLdErrorCode::ContextOverflow`](crate::JsonLdErrorCode::ContextOverflow).
+    ///
+    /// Without a budget each single context has a limit of 2^20.
+    ///
+    /// ```
+    /// use oxjsonld::JsonLdParser;
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::AtomicUsize;
+    ///
+    /// let budget = Arc::new(AtomicUsize::new(100));
+    /// let parser = JsonLdParser::new().with_context_budget(budget);
+    /// let node = r#"{"@context": {"name": "http://schema.org/name"}, "name": "Foo"}"#;
+    /// assert_eq!(parser.clone().for_slice(node).filter_map(Result::ok).count(), 1);
+    ///
+    /// let nodes = format!("[{}]", [node; 100].join(","));
+    /// assert!(parser.for_slice(&nodes).any(|quad| quad.is_err()));
+    /// ```
+    #[inline]
+    pub fn with_context_budget(mut self, budget: Arc<AtomicUsize>) -> Self {
+        self.context_budget = Some(budget);
+        self
+    }
+
     /// Parses a JSON-LD file from a [`Read`] implementation.
     ///
     /// Count the number of people:
@@ -408,6 +441,7 @@ impl JsonLdParser {
                 self.expand_context,
                 self.max_nesting,
                 self.context_cache.unwrap_or_default(),
+                self.context_budget,
             ),
             expended_events: Vec::new(),
             to_rdf: JsonLdToRdfConverter {

@@ -4,6 +4,7 @@ use crate::context::{
     json_slice_to_node,
 };
 use crate::context_cache::JsonLdContextCache;
+use crate::context_work::ContextWork;
 use crate::error::JsonLdErrorCode;
 use crate::profile::JsonLdProcessingMode;
 use crate::{JsonLdSyntaxError, MAX_CONTEXT_RECURSION};
@@ -256,6 +257,7 @@ impl JsonLdExpansionConverter {
         expand_context: Option<Vec<u8>>,
         max_nesting: usize,
         context_cache: JsonLdContextCache,
+        context_budget: Option<Arc<AtomicUsize>>,
     ) -> Self {
         let root_context = Arc::new(JsonLdContext::new_empty(base_url.clone()));
         Self {
@@ -279,6 +281,7 @@ impl JsonLdExpansionConverter {
                 max_nesting,
                 open_term_definitions: AtomicUsize::new(0),
                 base_iri_uses: AtomicUsize::new(0),
+                work: ContextWork::new(context_budget),
                 context_cache,
                 load_document_callback: None,
             },
@@ -334,13 +337,11 @@ impl JsonLdExpansionConverter {
                 return;
             }
         };
-        let context = Arc::new(self.context_processor.process_context(
+        let context = Arc::new(self.context_processor.process_used_context(
             &self.root_context,
             context,
             self.base_url.as_ref(),
-            &mut Vec::new(),
             false,
-            true,
             true,
             errors,
         ));
@@ -3053,13 +3054,11 @@ impl JsonLdExpansionConverter {
         context_content: Vec<JsonEvent<'static>>,
         errors: &mut Vec<JsonLdSyntaxError>,
     ) -> Arc<JsonLdContext> {
-        Arc::new(self.context_processor.process_context(
+        Arc::new(self.context_processor.process_used_context(
             active_context,
             json_node_from_events(context_content.into_iter().map(Ok)).unwrap(),
             self.base_url.as_ref(),
-            &mut Vec::new(),
             false,
-            true,
             true,
             errors,
         ))
@@ -3090,14 +3089,12 @@ impl JsonLdExpansionConverter {
         propagate: bool,
         errors: &mut Vec<JsonLdSyntaxError>,
     ) -> Option<JsonLdContext> {
-        Some(self.context_processor.process_context(
+        Some(self.context_processor.process_used_context(
             active_context,
             term_definition.context.clone()?,
             term_definition.base_url.as_ref().or(self.base_url.as_ref()),
-            &mut Vec::new(),
             override_protected,
             propagate,
-            true,
             errors,
         ))
     }

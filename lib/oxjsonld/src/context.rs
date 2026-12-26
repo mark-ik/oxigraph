@@ -1,4 +1,5 @@
-use crate::context_cache::JsonLdContextCache;
+use crate::context_cache::{JsonLdContextCache, LoadedContext};
+use crate::context_work::ContextWork;
 use crate::error::{JsonLdErrorCode, JsonLdSyntaxError};
 use crate::nesting::JsonNesting;
 use crate::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet, MAX_OPEN_TERM_DEFINITIONS};
@@ -95,6 +96,7 @@ pub struct JsonLdContextProcessor {
     pub open_term_definitions: AtomicUsize,
     /// Number of IRIs that have been resolved against the base IRI of an active context
     pub base_iri_uses: AtomicUsize,
+    pub work: ContextWork,
     pub context_cache: JsonLdContextCache,
     pub load_document_callback: Option<Arc<LoadDocumentCallback>>,
 }
@@ -123,8 +125,31 @@ pub struct JsonLdRemoteDocument {
 }
 
 impl JsonLdContextProcessor {
+    /// Processes a context of the document or of a term that it uses.
+    pub fn process_used_context(
+        &self,
+        active_context: &JsonLdContext,
+        local_context: JsonNode,
+        base_url: Option<&Iri<String>>,
+        override_protected: bool,
+        propagate: bool,
+        errors: &mut Vec<JsonLdSyntaxError>,
+    ) -> JsonLdContext {
+        self.work.start_context();
+        self.process_context(
+            active_context,
+            local_context,
+            base_url,
+            &mut Vec::new(),
+            override_protected,
+            propagate,
+            true,
+            errors,
+        )
+    }
+
     /// [Context Processing Algorithm](https://www.w3.org/TR/json-ld-api/#algorithm)
-    pub fn process_context(
+    fn process_context(
         &self,
         active_context: &JsonLdContext,
         local_context: JsonNode,
@@ -162,13 +187,16 @@ impl JsonLdContextProcessor {
         };
         // 5)
         for context in local_context {
+            if !self.work.spend(1, errors) {
+                break;
+            }
             let mut context = match context {
                 // 5.1)
                 JsonNode::Null => {
                     // 5.1.1)
                     if !override_protected {
                         for (name, def) in &*active_context.term_definitions {
-                            if def.protected {
+                            if def.protected && self.work.spend(1, errors) {
                                 errors.push(JsonLdSyntaxError::msg_and_code(format!("Definition of {name} will be overridden even if it's protected"), JsonLdErrorCode::InvalidContextNullification));
                             }
                         }
@@ -203,14 +231,14 @@ impl JsonLdContextProcessor {
                     }
                     // 5.2.3)
                     if remote_contexts.len() >= self.max_context_recursion {
-                        errors.push(JsonLdSyntaxError::msg_and_code(
+                        self.work.stop(
                             format!(
                                 "This processor only allows {} remote context, threshold exceeded",
                                 self.max_context_recursion
                             ),
-                            JsonLdErrorCode::ContextOverflow,
-                        ));
-                        continue;
+                            errors,
+                        );
+                        break;
                     }
                     // Remote contexts that follow each other from an empty context always give the same
                     let mut all_remote_contexts = result.remote_contexts.take().filter(|_| {
@@ -220,6 +248,9 @@ impl JsonLdContextProcessor {
                     });
                     if let Some(contexts) = &mut all_remote_contexts {
                         contexts.push(context.clone());
+                        if !self.work.spend(contexts.len() / 32, errors) {
+                            break;
+                        }
                         if let Some(mut processed) = self.context_cache.processed(contexts, self) {
                             processed.base_iri = result.base_iri.take();
                             processed.original_base_url = result.original_base_url.take();
@@ -230,20 +261,19 @@ impl JsonLdContextProcessor {
                     let error_count = errors.len();
                     let base_iri_uses = self.base_iri_uses.load(Ordering::Relaxed);
                     remote_contexts.push(context.clone());
-                    let (loaded_context_base, loaded_context_content) =
-                        match self.load_remote_context(&context) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                errors.push(e);
-                                remote_contexts.pop();
-                                continue;
-                            }
-                        };
+                    let loaded_context = match self.load_remote_context(&context, errors) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            errors.push(e);
+                            remote_contexts.pop();
+                            continue;
+                        }
+                    };
                     // 5.2.6)
                     result = self.process_context(
                         &result,
-                        loaded_context_content,
-                        loaded_context_base.as_ref(),
+                        loaded_context.content,
+                        loaded_context.base.as_ref(),
                         remote_contexts,
                         false,
                         true,
@@ -334,8 +364,8 @@ impl JsonLdContextProcessor {
                     }
                 };
                 // 5.6.4)
-                let (_, loaded_context_content) = match self.load_remote_context(&import) {
-                    Ok(r) => r,
+                let loaded_context_content = match self.load_remote_context(&import, errors) {
+                    Ok(r) => r.content,
                     Err(e) => {
                         errors.push(e);
                         continue;
@@ -555,15 +585,21 @@ impl JsonLdContextProcessor {
             ));
             return;
         }
+        // The first change to definitions that another context also has copies them
+        let is_shared = Arc::strong_count(&active_context.term_definitions) > 1;
+        let copied = active_context.term_definitions.len() * usize::from(is_shared);
+        if !self.work.spend(1 + copied / 16, errors) {
+            return;
+        }
         let open_term_definitions = self.open_term_definitions.fetch_add(1, Ordering::Relaxed);
         let _open_term_definition = OpenTermDefinition(&self.open_term_definitions);
         if open_term_definitions >= MAX_OPEN_TERM_DEFINITIONS {
-            errors.push(JsonLdSyntaxError::msg_and_code(
+            self.work.stop(
                 format!(
                     "This processor only allows {MAX_OPEN_TERM_DEFINITIONS} term definitions that depend on each other, threshold exceeded on {term}"
                 ),
-                JsonLdErrorCode::ContextOverflow,
-            ));
+                errors,
+            );
             return;
         }
         defined.insert(term.into(), false);
@@ -1459,9 +1495,11 @@ impl JsonLdContextProcessor {
     fn load_remote_context(
         &self,
         url: &str,
-    ) -> Result<(Option<Iri<String>>, JsonNode), JsonLdSyntaxError> {
+        errors: &mut Vec<JsonLdSyntaxError>,
+    ) -> Result<LoadedContext, JsonLdSyntaxError> {
         if let Some(loaded_context) = self.context_cache.loaded(url, self) {
             // 5.2.4)
+            self.work.spend(loaded_context.length / 256, errors);
             return Ok(loaded_context);
         }
 
@@ -1511,8 +1549,12 @@ impl JsonLdContextProcessor {
                 JsonLdErrorCode::InvalidRemoteContext,
             ));
         };
-        let document_url = Iri::parse(context_document.document_url).ok();
-        let loaded_context = (document_url, loaded_context);
+        let loaded_context = LoadedContext {
+            base: Iri::parse(context_document.document_url).ok(),
+            content: loaded_context,
+            length: context_document.document.len(),
+        };
+        self.work.spend(loaded_context.length / 256, errors);
         self.context_cache.insert_loaded(url, &loaded_context, self);
         Ok(loaded_context)
     }

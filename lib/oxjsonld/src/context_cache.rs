@@ -43,9 +43,17 @@ const MAX_TERM_DEFINITIONS: usize = if cfg!(test) { 64 } else { 1 << 16 };
 #[derive(Clone, Default)]
 pub struct JsonLdContextCache(Arc<Mutex<CachedContexts>>);
 
+#[derive(Clone)]
+pub(crate) struct LoadedContext {
+    pub base: Option<Iri<String>>,
+    pub content: JsonNode,
+    /// Of the document, in bytes
+    pub length: usize,
+}
+
 #[derive(Default)]
 struct CachedContexts {
-    loaded: HashMap<(String, usize), (Option<Iri<String>>, JsonNode)>,
+    loaded: HashMap<(String, usize), LoadedContext>,
     processed: HashMap<ProcessedContextKey, JsonLdContext>,
     /// The number of term definitions in `processed`
     term_definitions: usize,
@@ -80,7 +88,7 @@ impl JsonLdContextCache {
         &self,
         url: &str,
         processor: &JsonLdContextProcessor,
-    ) -> Option<(Option<Iri<String>>, JsonNode)> {
+    ) -> Option<LoadedContext> {
         let key = (url.into(), processor.max_nesting);
         self.lock().loaded.get(&key).cloned()
     }
@@ -88,7 +96,7 @@ impl JsonLdContextCache {
     pub(crate) fn insert_loaded(
         &self,
         url: &str,
-        context: &(Option<Iri<String>>, JsonNode),
+        context: &LoadedContext,
         processor: &JsonLdContextProcessor,
     ) {
         let key = (url.into(), processor.max_nesting);
