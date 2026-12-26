@@ -8,8 +8,7 @@ SELECT ?o1 ?o2 ?o4 ?o5 WHERE {
                 LATERAL { ?s :p4 ?o4 }
                 FILTER(4 = ?o4)
             }
-            LATERAL { ?s :p5 ?o5 }
-            FILTER(?o5 = ?o1)
+            LATERAL { ?s :p5 ?o5 FILTER(?o5 = ?o1) }
         }
         LATERAL { ?s :p2 ?o2 }
         FILTER(?o2 = 2 && NOT EXISTS { ?s :p3 ?o3 })

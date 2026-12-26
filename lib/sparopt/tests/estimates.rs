@@ -135,6 +135,42 @@ fn large_joins_are_hash_joins() {
 }
 
 #[test]
+fn comparisons_connect_patterns() {
+    assert_plan(
+        "SELECT * { ?d :author ?a . ?d :year ?y . ?p :award ?w FILTER(?y = ?w) }",
+        "((award LATERAL year) LATERAL author)",
+    );
+}
+
+#[test]
+fn only_values_that_stay_the_same_are_joined() {
+    for (filter, is_joined) in [
+        ("STR(?y) = STR(?w)", true),
+        ("sameTerm(?w + 1, ?y + 1)", true),
+        ("LCASE(?y) = LCASE(?w) && ?y != ?w", true),
+        ("STR(?y) = STR(?w + RAND())", false),
+        ("STR(?y) = STR(BNODE(?w))", false),
+        ("STR(?y) = :function(?w)", false),
+        ("BOUND(?y) = EXISTS { ?w ?w ?w }", false),
+        // These are not about both patterns
+        ("STR(?y) = '2020'", false),
+        ("STR(?y) = STR(RAND())", false),
+        ("STR(?w) = LCASE(?w)", false),
+        ("STR(?y) < STR(?w)", false),
+    ] {
+        for pattern in [
+            format!("?d :year ?y . ?p :author ?w FILTER({filter})"),
+            format!("?d :year ?y OPTIONAL {{ ?p :author ?w FILTER({filter}) }}"),
+        ] {
+            let query = format!("SELECT (COUNT(*) AS ?c) {{ {pattern} }}");
+            let plan = format!("{:?}", optimize(&query, &DOCUMENTS));
+            let has_equal_values = plan.contains("equal_values: Some(");
+            assert_eq!(has_equal_values, is_joined, "{pattern}: {plan}");
+        }
+    }
+}
+
+#[test]
 fn optionals_depend_on_both_sides() {
     assert_plan(
         "SELECT * { ?d :author ?a OPTIONAL { ?d :abstract ?t } }",

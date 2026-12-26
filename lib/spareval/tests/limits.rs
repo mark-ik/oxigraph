@@ -64,7 +64,7 @@ fn count(
 }
 
 /// Each query has to keep solutions, here with its number of rows
-const QUERIES: [(&str, usize); 14] = [
+const QUERIES: [(&str, usize); 17] = [
     (
         "SELECT * { { SELECT ?a ?b { ?a <knows> ?b } LIMIT 5000 } { SELECT ?b ?c { ?b <knows> ?c } LIMIT 5000 } }",
         PEOPLE,
@@ -100,6 +100,18 @@ const QUERIES: [(&str, usize); 14] = [
     ("SELECT * { ?a (<knows>|<age>) ?b }", 2 * PEOPLE),
     ("CONSTRUCT { ?a <old> ?b } { ?a <age> ?b }", PEOPLE),
     ("ASK { <0> <knows>* <none> }", 0),
+    (
+        "SELECT * { { SELECT ?a ?b { ?a <age> ?b } LIMIT 5000 } { SELECT ?c ?d { ?c <age> ?d } LIMIT 50 } FILTER(?b = ?d) }",
+        5000,
+    ),
+    (
+        "SELECT * { ?a <age> ?b OPTIONAL { ?c <age> ?d FILTER(?d = ?b + 39) } }",
+        3900 + 10_000,
+    ),
+    (
+        "SELECT * { ?a <age> ?b FILTER(NOT EXISTS { ?c <age> ?d FILTER(?d = ?b + 35) }) }",
+        3500,
+    ),
 ];
 
 #[test]
@@ -181,6 +193,36 @@ fn a_query_ends_wherever_it_is_cancelled() {
             );
             assert_eq!(checks.load(Ordering::Relaxed), end, "{query}");
         }
+    }
+}
+
+#[test]
+fn a_few_values_are_looked_up_without_memory() {
+    let query = "SELECT * { VALUES ?b { 1 2 3 } OPTIONAL { ?c <age> ?d FILTER(?d = ?b) } }";
+    let evaluator = QueryEvaluator::new().with_memory_limit(4_000);
+    assert_eq!(count(&evaluator, &people(), query).unwrap(), 300);
+}
+
+#[test]
+fn the_cancellation_is_checked_for_each_value() {
+    let dataset = people();
+    for (pattern, checks_for_one) in [
+        // 100 people have the age 1, and none of them fulfils the other condition
+        (
+            "FILTER(EXISTS { ?c <age> ?d FILTER(?d = ?b && ?c = ?d) })",
+            100,
+        ),
+        // Nothing is read
+        ("LATERAL { ?c <age> ?d FILTER(?d = ?b / 0) }", 1),
+    ] {
+        let checks = |times: usize| {
+            let (evaluator, checks) = cancelled_at(usize::MAX);
+            let values = "1 ".repeat(times);
+            let query = format!("SELECT * {{ VALUES ?b {{ {values} }} {pattern} }}");
+            assert_eq!(count(&evaluator, &dataset, &query).unwrap(), 0);
+            checks.load(Ordering::Relaxed)
+        };
+        assert!(checks(20) >= checks(10) + 10 * checks_for_one, "{pattern}");
     }
 }
 

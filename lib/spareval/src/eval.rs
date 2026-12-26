@@ -11,10 +11,16 @@ use crate::expression::{
     build_expression_evaluator, try_build_internal_expression_evaluator,
 };
 use crate::limits::Limits;
+use crate::lookup::{
+    ComputedValue, Condition, KnownValue, KnownVariable, LookUp, LookUpPattern, LookUpSubject,
+};
+#[cfg(feature = "sep-0006")]
+use crate::lookup_join::LookUpJoinIterator;
 use crate::model::{QuerySolutionIter, QueryTripleIter};
 use crate::rows::{JoinCandidates, JoinTable, RowSet};
 use crate::service::ServiceHandlerRegistry;
 use crate::sort::{Sorter, write_sort_key};
+use crate::values::{ValueHash, is_only_equal_to_itself};
 use crate::{
     AggregateFunctionAccumulator, CustomAggregateFunctionRegistry, QueryDatasetSpecification,
 };
@@ -35,15 +41,15 @@ use spargebra::term::{
     GroundTerm, GroundTermPattern, NamedNodePattern, TermPattern, TriplePattern,
 };
 use sparopt::algebra::{
-    AggregateExpression, Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm,
+    AggregateExpression, EqualValues, Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm,
     MinusAlgorithm, OrderExpression,
 };
-use sparopt::{Optimizer, QuadsEstimate, Statistics};
+use sparopt::{Optimizer, QuadsEstimate, Statistics, split_known_values};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
-use std::iter::{Peekable, empty, from_fn, once};
+use std::iter::{empty, from_fn, once};
 use std::marker::PhantomData;
 use std::mem::take;
 use std::rc::Rc;
@@ -52,7 +58,7 @@ use std::sync::{Arc, atomic};
 use std::{fmt, io};
 // TODO: make expression raise error when relevant (storage I/O)
 
-type InternalTupleEvaluator<'a, T> =
+pub type InternalTupleEvaluator<'a, T> =
     Rc<dyn Fn(InternalTuple<T>) -> InternalTuplesIterator<'a, T> + 'a>;
 
 /// Wrapper on top of [`QueryableDataset`]
@@ -500,6 +506,20 @@ impl<T: Clone> InternalTuple<T> {
         self.inner.iter().cloned()
     }
 
+    /// The same graph and only the values at these places
+    pub fn restricted_to(&self, indexes: &[usize]) -> Self {
+        let mut restricted = Self {
+            inner: Vec::new(),
+            graph_name: self.graph_name.clone(),
+        };
+        for index in indexes {
+            if let Some(value) = self.get(*index) {
+                restricted.set(*index, value.clone());
+            }
+        }
+        restricted
+    }
+
     /// The same graph with only this value, which becomes the first one
     pub fn with_only(&self, index: usize) -> Self {
         Self {
@@ -573,7 +593,7 @@ pub type InternalTuplesIterator<'a, T> =
 
 /// Returns the error at once and frees what was kept when the iterator is dropped,
 /// because that takes tens of milliseconds for millions of solutions
-fn error_before_drop<'a, T: 'a>(
+pub fn error_before_drop<'a, T: 'a>(
     error: QueryEvaluationError,
     kept: impl Sized + 'a,
 ) -> InternalTuplesIterator<'a, T> {
@@ -849,17 +869,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             &mut stat_children,
             needed,
         );
-        let stats = Rc::new(EvalNodeWithStats {
-            // Formatting recurses per IN item, so only when explaining.
-            label: if self.explain {
-                eval_node_label(pattern)
-            } else {
-                String::new()
-            },
-            children: stat_children,
-            exec_count: Cell::new(0),
-            exec_duration: Cell::new(self.run_stats.then(DayTimeDuration::default)),
-        });
+        let stats = self.stats(pattern, stat_children);
         let mut evaluator = match evaluator {
             Ok(e) => e,
             Err(e) => return (Err(e), stats),
@@ -883,6 +893,24 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             })
         }
         (Ok(evaluator), stats)
+    }
+
+    fn stats(
+        &self,
+        pattern: &GraphPattern,
+        children: Vec<Rc<EvalNodeWithStats>>,
+    ) -> Rc<EvalNodeWithStats> {
+        Rc::new(EvalNodeWithStats {
+            // Formatting recurses per IN item, so only when explaining.
+            label: if self.explain {
+                eval_node_label(pattern)
+            } else {
+                String::new()
+            },
+            children,
+            exec_count: Cell::new(0),
+            exec_duration: Cell::new(self.run_stats.then(DayTimeDuration::default)),
+        })
     }
 
     fn build_graph_pattern_evaluator(
@@ -1286,19 +1314,24 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 let right = right?;
 
                 match algorithm {
-                    JoinAlgorithm::HashBuildLeftProbeRight { keys } => {
-                        // Without keys it is a cartesian product
+                    JoinAlgorithm::HashBuildLeftProbeRight { keys, equal_values } => {
+                        // Without keys and equal values it is a cartesian product
                         let build = left;
                         let probe = right;
                         let keys = keys
                             .iter()
                             .map(|v| encode_variable(encoded_variables, v))
                             .collect::<Vec<_>>();
+                        let (build_value, probe_value) = self.equal_value_evaluators(
+                            equal_values.as_deref(),
+                            encoded_variables,
+                            stat_children,
+                        )?;
                         let limits = self.dataset.limits.clone();
                         Rc::new(move |from| {
                             let mut solutions = build(from.clone());
                             let mut built = JoinTable::new(&keys, &limits);
-                            let error = match built.fill(&mut solutions) {
+                            let error = match built.fill(&mut solutions, build_value.as_ref()) {
                                 Ok(()) => None,
                                 Err(error) if error.can_be_silent() => Some(error),
                                 // We return non-silent errors proactively to abort execution
@@ -1317,13 +1350,12 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                             if let Some(error) = error {
                                 return Box::new(once(Err(error)));
                             }
-                            Box::new(HashJoinIterator {
+                            Box::new(HashJoinIterator::new(
                                 probe_iter,
-                                probe_tuple: None,
+                                probe_value.clone(),
                                 built,
-                                candidates: JoinCandidates::default(),
-                                limits: limits.clone(),
-                            })
+                                &limits,
+                            ))
                         })
                     }
                 }
@@ -1358,6 +1390,32 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                                 left_tuple_to_yield: None,
                                 limits: limits.clone(),
                             })
+                        }));
+                    }
+                }
+                if let GraphPattern::Filter { inner, expression } = right.as_ref() {
+                    let mut right_children = Vec::new();
+                    if let Some(look_up) =
+                        self.look_up(inner, expression, encoded_variables, &mut right_children)?
+                    {
+                        let look_up = Rc::new(look_up);
+                        let right_stats = self.stats(right, right_children);
+                        stat_children.push(Rc::clone(&right_stats));
+                        let run_stats = self.run_stats;
+                        return Ok(Rc::new(move |from| {
+                            let solutions = Box::new(LookUpJoinIterator::new(
+                                left(from.clone()),
+                                from,
+                                Rc::clone(&look_up),
+                            ));
+                            if run_stats {
+                                Box::new(StatsIterator {
+                                    inner: solutions,
+                                    stats: Rc::clone(&right_stats),
+                                })
+                            } else {
+                                solutions
+                            }
                         }));
                     }
                 }
@@ -1402,7 +1460,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                         Rc::new(move |from| {
                             let mut solutions = right(from.clone());
                             let mut right = JoinTable::new(&keys, &limits);
-                            if let Err(error) = right.fill(&mut solutions) {
+                            if let Err(error) = right.fill(&mut solutions, None) {
                                 return error_before_drop(error, (right, solutions));
                             }
                             drop(solutions);
@@ -1451,17 +1509,22 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 )?;
 
                 match algorithm {
-                    LeftJoinAlgorithm::HashBuildRightProbeLeft { keys } => {
+                    LeftJoinAlgorithm::HashBuildRightProbeLeft { keys, equal_values } => {
                         // Real hash join
                         let keys = keys
                             .iter()
                             .map(|v| encode_variable(encoded_variables, v))
                             .collect::<Vec<_>>();
+                        let (left_value, right_value) = self.equal_value_evaluators(
+                            equal_values.as_deref(),
+                            encoded_variables,
+                            stat_children,
+                        )?;
                         let limits = self.dataset.limits.clone();
                         Rc::new(move |from| {
                             let mut solutions = right(from.clone());
                             let mut right = JoinTable::new(&keys, &limits);
-                            if let Err(error) = right.fill(&mut solutions) {
+                            if let Err(error) = right.fill(&mut solutions, right_value.as_ref()) {
                                 return error_before_drop(error, (right, solutions));
                             }
                             drop(solutions);
@@ -1470,6 +1533,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                             }
                             Box::new(HashLeftJoinIterator {
                                 left_iter: left(from),
+                                left_value: left_value.clone(),
                                 left_tuple: None,
                                 right,
                                 candidates: JoinCandidates::default(),
@@ -1482,30 +1546,16 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 }
             }
             GraphPattern::Filter { inner, expression } => {
+                if let Some(look_up) =
+                    self.look_up(inner, expression, encoded_variables, stat_children)?
+                {
+                    return Ok(Rc::new(move |from| look_up.evaluate(from)));
+                }
                 let (child, child_stats) = self.graph_pattern_evaluator(inner, encoded_variables);
                 stat_children.push(child_stats);
                 let child = child?;
-                let expression = self.effective_boolean_value_expression_evaluator(
-                    expression,
-                    encoded_variables,
-                    stat_children,
-                )?;
-                let expression_error = Rc::clone(&self.dataset.expression_error);
-                Rc::new(move |from| {
-                    let expression = Rc::clone(&expression);
-                    let expression_error = Rc::clone(&expression_error);
-                    Box::new(child(from).filter_map(move |tuple| {
-                        let tuple = match tuple {
-                            Ok(tuple) => tuple,
-                            Err(error) => return Some(Err(error)),
-                        };
-                        let is_kept = expression(&tuple).unwrap_or(false);
-                        if let Some(error) = expression_error.take() {
-                            return Some(Err(error));
-                        }
-                        is_kept.then_some(Ok(tuple))
-                    }))
-                })
+                let condition = self.condition(expression, encoded_variables, stat_children)?;
+                Rc::new(move |from| condition.filter(child(from)))
             }
             GraphPattern::Union { inner } => {
                 let children = inner
@@ -1955,6 +2005,194 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 accumulate(evaluator, distinct, move || CustomAccumulator(function()))
             }
         })
+    }
+
+    fn condition(
+        &self,
+        expression: &Expression,
+        encoded_variables: &mut Vec<Variable>,
+        stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
+    ) -> Result<Condition<'a, D::InternalTerm>, QueryEvaluationError> {
+        Ok(Condition {
+            evaluator: self.effective_boolean_value_expression_evaluator(
+                expression,
+                encoded_variables,
+                stat_children,
+            )?,
+            error: Rc::clone(&self.dataset.expression_error),
+        })
+    }
+
+    /// `None` if the filter does not tell what to read
+    fn look_up(
+        &self,
+        pattern: &GraphPattern,
+        filter: &Expression,
+        encoded_variables: &mut Vec<Variable>,
+        stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
+    ) -> Result<Option<LookUp<'a, D::InternalTerm>>, QueryEvaluationError> {
+        let (known, others) = split_known_values(pattern, filter);
+        if known.is_empty() {
+            return Ok(None);
+        }
+        let (read, stats) = self.graph_pattern_evaluator(pattern, encoded_variables);
+        stat_children.push(stats);
+        let read = read?;
+        let mut variables = Vec::new();
+        pattern.lookup_used_variables(&mut |v| {
+            variables.push(encode_variable(encoded_variables, v));
+        });
+        let subject = match pattern {
+            GraphPattern::QuadPattern { subject, .. } | GraphPattern::Path { subject, .. } => {
+                match subject {
+                    GroundTermPattern::NamedNode(_) | GroundTermPattern::Literal(_) => {
+                        LookUpSubject::Constant
+                    }
+                    GroundTermPattern::Variable(v) => {
+                        LookUpSubject::Variable(encode_variable(encoded_variables, v))
+                    }
+                    #[cfg(feature = "sparql-12")]
+                    GroundTermPattern::Triple(_) => LookUpSubject::Other,
+                }
+            }
+            _ => LookUpSubject::Other,
+        };
+        let known_conditions = Expression::and_all(known.iter().map(|k| k.condition.clone()));
+        let known_conditions =
+            self.condition(&known_conditions, encoded_variables, stat_children)?;
+        let other_conditions = if others.is_empty() {
+            None
+        } else {
+            let others = Expression::and_all(others.into_iter().cloned());
+            Some(self.condition(&others, encoded_variables, stat_children)?)
+        };
+        let known = known
+            .into_iter()
+            .map(|known| {
+                Ok(KnownVariable {
+                    variable: encode_variable(encoded_variables, known.variable),
+                    value: self.known_value(&known, encoded_variables, stat_children)?,
+                })
+            })
+            .collect::<Result<Vec<_>, QueryEvaluationError>>()?;
+        Ok(Some(LookUp {
+            pattern: LookUpPattern {
+                read,
+                variables,
+                subject,
+            },
+            known,
+            known_conditions,
+            other_conditions,
+            limits: self.dataset.limits.clone(),
+            last_read: RefCell::new(None),
+        }))
+    }
+
+    fn known_value(
+        &self,
+        known: &sparopt::KnownValue<'_>,
+        encoded_variables: &mut Vec<Variable>,
+        stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
+    ) -> Result<KnownValue<'a, D::InternalTerm>, QueryEvaluationError> {
+        let constants = known
+            .values
+            .iter()
+            .map(|value| match value {
+                Expression::NamedNode(node) => Some(self.encode_term(node.clone())),
+                Expression::Literal(literal) => Some(self.encode_term(literal.clone())),
+                _ => None,
+            })
+            .collect::<Option<Result<Rc<[_]>, _>>>();
+        if let Some(constants) = constants {
+            return Ok(KnownValue::Constants(constants?));
+        }
+        let [value] = known.values[..] else {
+            unreachable!("Only constants are alternatives of each other")
+        };
+        let variable_hash = self.value_hash_evaluator(
+            &known.variable.clone().into(),
+            known.is_same_term,
+            encoded_variables,
+            stat_children,
+        )?;
+        let is_same_term = known.is_same_term;
+        let dataset = self.dataset.clone();
+        let internal_value =
+            self.internal_expression_evaluator(value, encoded_variables, stat_children)?;
+        let value: ExpressionEvaluator<'a, _, _> = if let Some(value) = internal_value {
+            Rc::new(move |tuple| {
+                let term = value(tuple)?;
+                if is_same_term {
+                    return Some(ComputedValue::Term(term));
+                }
+                let value = dataset.externalize_expression_term(term.clone()).ok()?;
+                Some(if is_only_equal_to_itself(&value) {
+                    ComputedValue::Term(term)
+                } else {
+                    ComputedValue::Comparable(ValueHash::new(&value, false)?)
+                })
+            })
+        } else {
+            let value = self.expression_evaluator(value, encoded_variables, stat_children)?;
+            Rc::new(move |tuple| {
+                let value = value(tuple)?;
+                Some(if is_same_term || is_only_equal_to_itself(&value) {
+                    ComputedValue::Term(dataset.internalize_expression_term(value).ok()?)
+                } else {
+                    ComputedValue::Comparable(ValueHash::new(&value, false)?)
+                })
+            })
+        };
+        Ok(KnownValue::Computed {
+            value,
+            variable_hash,
+        })
+    }
+
+    /// Two solutions with equal values have a hash in common
+    fn value_hash_evaluator(
+        &self,
+        expression: &Expression,
+        is_same_term: bool,
+        encoded_variables: &mut Vec<Variable>,
+        stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
+    ) -> Result<
+        ExpressionEvaluator<'a, InternalTuple<D::InternalTerm>, ValueHash>,
+        QueryEvaluationError,
+    > {
+        let value = self.expression_evaluator(expression, encoded_variables, stat_children)?;
+        Ok(Rc::new(move |tuple| {
+            ValueHash::new(&value(tuple)?, is_same_term)
+        }))
+    }
+
+    /// For the solutions of the left side and for the ones of the right side of a join
+    #[expect(clippy::type_complexity)]
+    fn equal_value_evaluators(
+        &self,
+        equal_values: Option<&EqualValues>,
+        encoded_variables: &mut Vec<Variable>,
+        stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
+    ) -> Result<
+        (
+            Option<ExpressionEvaluator<'a, InternalTuple<D::InternalTerm>, ValueHash>>,
+            Option<ExpressionEvaluator<'a, InternalTuple<D::InternalTerm>, ValueHash>>,
+        ),
+        QueryEvaluationError,
+    > {
+        let Some(EqualValues {
+            left,
+            right,
+            is_same_term,
+        }) = equal_values
+        else {
+            return Ok((None, None));
+        };
+        let mut evaluator = |value| {
+            self.value_hash_evaluator(value, *is_same_term, encoded_variables, stat_children)
+        };
+        Ok((Some(evaluator(left)?), Some(evaluator(right)?)))
     }
 
     #[expect(clippy::type_complexity)]
@@ -3333,15 +3571,51 @@ impl<'a, D: QueryableDataset<'a>> Clone for PathEvaluator<'a, D> {
     }
 }
 
-struct HashJoinIterator<'a, T> {
-    probe_iter: Peekable<InternalTuplesIterator<'a, T>>,
+pub struct HashJoinIterator<'a, T, I> {
+    probe_iter: I,
+    /// If the rows are also to be found by a value
+    probe_value: Option<ExpressionEvaluator<'a, InternalTuple<T>, ValueHash>>,
     probe_tuple: Option<InternalTuple<T>>,
     built: JoinTable<T>,
     candidates: JoinCandidates,
     limits: Limits,
 }
 
-impl<T: Clone + Eq + Hash> Iterator for HashJoinIterator<'_, T> {
+impl<'a, T, I> HashJoinIterator<'a, T, I> {
+    pub fn new(
+        probe_iter: I,
+        probe_value: Option<ExpressionEvaluator<'a, InternalTuple<T>, ValueHash>>,
+        built: JoinTable<T>,
+        limits: &Limits,
+    ) -> Self {
+        Self {
+            probe_iter,
+            probe_value,
+            probe_tuple: None,
+            built,
+            candidates: JoinCandidates::default(),
+            limits: limits.clone(),
+        }
+    }
+}
+
+/// The rows to compare with a solution of the other side
+fn join_candidates<T: Clone + Hash>(
+    table: &JoinTable<T>,
+    solution: &InternalTuple<T>,
+    value: Option<&ExpressionEvaluator<'_, InternalTuple<T>, ValueHash>>,
+) -> Result<JoinCandidates, QueryEvaluationError> {
+    match value {
+        None => table.candidates(solution),
+        Some(value) => Ok(value(solution)
+            .map(|value| table.candidates_with_value(solution, value))
+            .unwrap_or_default()),
+    }
+}
+
+impl<T: Clone + Eq + Hash, I: Iterator<Item = Result<InternalTuple<T>, QueryEvaluationError>>>
+    Iterator for HashJoinIterator<'_, T, I>
+{
     type Item = Result<InternalTuple<T>, QueryEvaluationError>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -3358,7 +3632,8 @@ impl<T: Clone + Eq + Hash> Iterator for HashJoinIterator<'_, T> {
                 }
             }
             match self.probe_iter.next()?.and_then(|probe_tuple| {
-                self.candidates = self.built.candidates(&probe_tuple)?;
+                self.candidates =
+                    join_candidates(&self.built, &probe_tuple, self.probe_value.as_ref())?;
                 Ok(probe_tuple)
             }) {
                 Ok(probe_tuple) => self.probe_tuple = Some(probe_tuple),
@@ -3378,6 +3653,8 @@ impl<T: Clone + Eq + Hash> Iterator for HashJoinIterator<'_, T> {
 
 struct HashLeftJoinIterator<'a, T> {
     left_iter: InternalTuplesIterator<'a, T>,
+    /// If the rows are also to be found by a value
+    left_value: Option<ExpressionEvaluator<'a, InternalTuple<T>, ValueHash>>,
     left_tuple: Option<InternalTuple<T>>,
     right: JoinTable<T>,
     candidates: JoinCandidates,
@@ -3411,7 +3688,8 @@ impl<T: Clone + Eq + Hash> Iterator for HashLeftJoinIterator<'_, T> {
                 }
             }
             match self.left_iter.next()?.and_then(|left_tuple| {
-                self.candidates = self.right.candidates(&left_tuple)?;
+                self.candidates =
+                    join_candidates(&self.right, &left_tuple, self.left_value.as_ref())?;
                 Ok(left_tuple)
             }) {
                 Ok(left_tuple) => {
@@ -4062,8 +4340,13 @@ fn eval_node_label(node: &GraphPattern) -> String {
             "Extend({} -> {variable})",
             FormattableExpression(expression)
         ),
-        GraphPattern::Filter { expression, .. } => {
-            format!("Filter({})", FormattableExpression(expression))
+        GraphPattern::Filter { inner, expression } => {
+            let is_look_up = !split_known_values(inner, expression).0.is_empty();
+            format!(
+                "{}({})",
+                if is_look_up { "LookUp" } else { "Filter" },
+                FormattableExpression(expression)
+            )
         }
         GraphPattern::Graph { graph_name, .. } => format!("Graph({graph_name})"),
         GraphPattern::Group {
@@ -4082,9 +4365,9 @@ fn eval_node_label(node: &GraphPattern) -> String {
             )
         }
         GraphPattern::Join { algorithm, .. } => match algorithm {
-            JoinAlgorithm::HashBuildLeftProbeRight { keys } => format!(
+            JoinAlgorithm::HashBuildLeftProbeRight { keys, equal_values } => format!(
                 "Join(HashBuildLeftProbeRight, keys = {})",
-                format_list(keys)
+                format_join_keys(keys, equal_values.as_deref())
             ),
         },
         #[cfg(feature = "sep-0006")]
@@ -4110,9 +4393,9 @@ fn eval_node_label(node: &GraphPattern) -> String {
             expression,
             ..
         } => match algorithm {
-            LeftJoinAlgorithm::HashBuildRightProbeLeft { keys } => format!(
+            LeftJoinAlgorithm::HashBuildRightProbeLeft { keys, equal_values } => format!(
                 "LeftJoin(HashBuildRightProbeLeft, keys = {}, expression = {})",
-                format_list(keys),
+                format_join_keys(keys, equal_values.as_deref()),
                 FormattableExpression(expression)
             ),
         },
@@ -4207,6 +4490,19 @@ impl fmt::Display for FormattableOrderExpression<'_> {
             }
         }
     }
+}
+
+fn format_join_keys(keys: &[Variable], equal_values: Option<&EqualValues>) -> String {
+    let equal_values = equal_values.map(|equal| {
+        let (left, right) = (equal.left.clone(), equal.right.clone());
+        let condition = if equal.is_same_term {
+            Expression::same_term(left, right)
+        } else {
+            Expression::equal(left, right)
+        };
+        FormattableExpression(&condition).to_string()
+    });
+    format_list(keys.iter().map(ToString::to_string).chain(equal_values))
 }
 
 fn format_list<T: ToString>(values: impl IntoIterator<Item = T>) -> String {

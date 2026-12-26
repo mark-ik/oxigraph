@@ -133,6 +133,36 @@ fn a_failed_read_is_an_error_of_the_query() {
 }
 
 #[test]
+fn a_failure_of_the_last_read_is_an_error_of_the_query() {
+    for query in [
+        "SELECT * WHERE { ?s ?p ?o FILTER(EXISTS { ?s <urn:q> ?q }) }",
+        "SELECT * WHERE { ?s ?p ?o FILTER(?p = <urn:p> && EXISTS { ?s <urn:q> ?q }) }",
+    ] {
+        let (error, reads) = first_error(query, u32::MAX, false);
+        assert!(error.is_none(), "{query}: {error:?}");
+        let (error, _) = first_error(query, reads - 1, false);
+        assert!(
+            matches!(error, Some(QueryEvaluationError::Dataset(_))),
+            "{query}, failure after {} reads: {error:?}",
+            reads - 1
+        );
+    }
+}
+
+#[test]
+fn nothing_is_read_after_a_failure_in_exists() {
+    let values = "<urn:s> ".repeat(100);
+    let query =
+        format!("SELECT * WHERE {{ VALUES ?s {{ {values} }} FILTER(EXISTS {{ ?s <urn:p> ?o }}) }}");
+    let (error, reads) = first_error(&query, 50, false);
+    assert!(
+        matches!(error, Some(QueryEvaluationError::Dataset(_))),
+        "{error:?}"
+    );
+    assert_eq!(reads, 51);
+}
+
+#[test]
 fn nothing_is_read_after_a_cancellation() {
     let mut failures = Vec::new();
     for query in QUERIES {

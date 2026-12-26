@@ -1,8 +1,9 @@
 use crate::algebra::{
-    AggregateExpression, Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm,
+    AggregateExpression, EqualValues, Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm,
     MinusAlgorithm, OrderExpression,
 };
 use crate::estimate::{Estimate, Estimator, Remembered, Statistics};
+use crate::known_values::{conditions, is_applied, is_repeatable, known_value};
 #[cfg(feature = "sep-0006")]
 use crate::optimizer::is_correct_in_for_loop;
 use crate::optimizer::{Optimizer, does_contain_exists};
@@ -11,6 +12,8 @@ use oxrdf::GraphName;
 use spargebra::term::NamedNodePattern;
 use std::cmp::Ordering;
 use std::mem::replace;
+#[cfg(feature = "sep-0006")]
+use std::slice;
 
 /// Up to this cost it does not matter that a hash join has to fill its table before the first solution.
 const QUICK_START: f64 = 50_000.;
@@ -81,6 +84,24 @@ impl Input<'_> {
 struct Filter<'a> {
     expression: &'a Expression,
     variables: Vec<usize>,
+    /// The two values it compares, if both depend on the solution
+    equal_values: Option<[Side<'a>; 2]>,
+}
+
+/// One of the values that a filter compares
+#[derive(Clone)]
+struct Side<'a> {
+    expression: &'a Expression,
+    variables: Vec<usize>,
+}
+
+/// A filter that compares a value of one part with a value of another one
+struct Comparison<'a> {
+    left: &'a Expression,
+    right: &'a Expression,
+    is_same_term: bool,
+    /// The pairs of solutions for which they are equal
+    share: f64,
 }
 
 /// A pattern to join with others
@@ -115,8 +136,12 @@ enum Order {
 enum Method {
     #[cfg(feature = "sep-0006")]
     ForLoop,
-    HashBuildLeft,
-    HashBuildRight,
+    HashBuildLeft {
+        by_value: bool,
+    },
+    HashBuildRight {
+        by_value: bool,
+    },
 }
 
 impl JoinPlanner<'_> {
@@ -127,9 +152,10 @@ impl JoinPlanner<'_> {
         input: Input<'_>,
     ) -> GraphPattern {
         match pattern {
-            GraphPattern::QuadPattern { .. }
-            | GraphPattern::Path { .. }
-            | GraphPattern::Values { .. } => pattern,
+            GraphPattern::QuadPattern { .. } | GraphPattern::Path { .. } => {
+                with_known_values(&pattern, filters, input.types).unwrap_or(pattern)
+            }
+            GraphPattern::Values { .. } => pattern,
             GraphPattern::Service { .. } => {
                 // We don't do join reordering inside of SERVICE calls, we don't know about cardinalities
                 pattern
@@ -154,7 +180,12 @@ impl JoinPlanner<'_> {
                 mut expression,
                 variable,
             } => {
-                let inner = self.plan(*inner, filters, input);
+                let id = input.types.id(&variable);
+                let filters = (filters.iter())
+                    .filter(|filter| !filter.variables.contains(&id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let inner = self.plan(*inner, &filters, input);
                 self.plan_exists(&mut expression, &inner, input);
                 GraphPattern::extend(inner, variable, expression)
             }
@@ -325,28 +356,40 @@ impl JoinPlanner<'_> {
         input: Input<'_>,
     ) -> GraphPattern {
         // We flatten the join operation
-        let mut elements = Vec::new();
+        let mut patterns = Vec::new();
         let mut todo = vec![right, left];
         while let Some(pattern) = todo.pop() {
             if let GraphPattern::Join { left, right, .. } = pattern {
                 todo.push(*right);
                 todo.push(*left);
             } else {
-                #[cfg(feature = "sep-0006")]
-                let unplanned = contains_joins(&pattern).then(|| pattern.clone());
-                let pattern = self.plan(pattern, filters, input);
-                elements.push(Element {
-                    part: self.part(&pattern, filters, input),
-                    pattern,
-                    #[cfg(feature = "sep-0006")]
-                    unplanned,
-                });
+                patterns.push(pattern);
             }
+        }
+        #[cfg(feature = "sep-0006")]
+        let filters = &without_conditions_of(&patterns, filters);
+
+        let mut elements = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            #[cfg(feature = "sep-0006")]
+            let unplanned = (contains_joins(&pattern)
+                || !is_quad_pattern_or_path(&pattern)
+                    && filters.iter().any(|filter| filter.equal_values.is_some()))
+            .then(|| pattern.clone());
+            let pattern = self.plan(pattern, filters, input);
+            let part = self.part(&pattern, filters, input);
+            elements.push(Element {
+                pattern,
+                #[cfg(feature = "sep-0006")]
+                unplanned: unplanned
+                    .filter(|unplanned| contains_joins(unplanned) || part.is_compared(filters)),
+                part,
+            });
         }
 
         // The patterns that do not share any variable require a cartesian product, we do it at the end
         let mut orders = Vec::new();
-        for component in split_components(&elements) {
+        for component in split_components(&elements, filters) {
             orders.push(self.choose_order(&elements, component, filters, input));
         }
         let mut elements = elements.into_iter().map(Some).collect::<Vec<_>>();
@@ -377,7 +420,10 @@ impl JoinPlanner<'_> {
                 .estimate(&Estimate::single(), pattern, &types),
             solutions: self.estimator.estimate(input.solutions, pattern, &types),
             types,
-            filtered: vec![false; filters.len()],
+            filtered: filters
+                .iter()
+                .map(|filter| is_applied(pattern, filter.expression))
+                .collect(),
         };
         part.filter(filters);
         part
@@ -440,7 +486,7 @@ impl JoinPlanner<'_> {
             while let Some((position, _)) = others
                 .iter()
                 .enumerate()
-                .filter(|(_, i)| elements[**i].part.has_key_in(&joined.types))
+                .filter(|(_, i)| joined.is_connected_to(&elements[**i].part, filters))
                 .map(|(position, i)| (position, joined.size_with(&elements[*i].part, filters)))
                 .min_by(|(_, a), (_, b)| a.total_cmp(b))
             {
@@ -479,7 +525,7 @@ impl JoinPlanner<'_> {
             if let Some((_, part)) = &groups[right] {
                 for (left, group) in groups[..right].iter().enumerate() {
                     if let Some((_, other)) = group {
-                        if part.has_key_in(&other.types) {
+                        if other.is_connected_to(part, filters) {
                             sizes.push((other.size_with(part, filters), left, right));
                         }
                     }
@@ -541,19 +587,26 @@ impl JoinPlanner<'_> {
         solutions.join(&right.alone);
 
         let has_keys = right.has_key_in(&left.types);
-        let hash_join = |build: &Estimate, probe: &Estimate| Cost {
-            total: build.hash_join_cost(probe, input.solutions, has_keys) + solutions.size,
-            start: build.hash_join_start(input.solutions),
+        let comparison = left.comparison_with(right, filters);
+        let hash_join = |build: &Estimate, probe: &Estimate| {
+            hash_join_cost(
+                build,
+                probe,
+                solutions.size,
+                has_keys,
+                comparison.as_ref(),
+                input,
+            )
         };
-        let mut method = Method::HashBuildLeft;
-        let mut cost = hash_join(&left.solutions, &right.solutions);
-        let other_cost = hash_join(&right.solutions, &left.solutions);
+        let (mut cost, by_value) = hash_join(&left.solutions, &right.solutions);
+        let mut method = Method::HashBuildLeft { by_value };
+        let (other_cost, by_value) = hash_join(&right.solutions, &left.solutions);
         if other_cost.compare(&cost, input).is_lt() {
-            (method, cost) = (Method::HashBuildRight, other_cost);
+            (method, cost) = (Method::HashBuildRight { by_value }, other_cost);
         }
         #[cfg(feature = "sep-0006")]
         if let Some(for_loop_cost) = right_pattern
-            .and_then(|pattern| self.for_loop_cost(pattern, left, input))
+            .and_then(|pattern| self.for_loop_cost(pattern, left, filters, input))
             .filter(|for_loop_cost| for_loop_cost.compare(&cost, input).is_le())
         {
             (method, cost) = (Method::ForLoop, for_loop_cost);
@@ -622,16 +675,31 @@ impl JoinPlanner<'_> {
             filters,
             input,
         );
-        let algorithm = JoinAlgorithm::HashBuildLeftProbeRight {
-            keys: (left.part.types).common_variables(&right.part.types, input.types),
-        };
+        let algorithm =
+            |build: &Part, probe: &Part, by_value: bool| JoinAlgorithm::HashBuildLeftProbeRight {
+                keys: (build.types).common_variables(&probe.types, input.types),
+                equal_values: by_value
+                    .then(|| build.comparison_with(probe, filters))
+                    .flatten()
+                    .map(Into::into),
+            };
         let pattern = match method {
             #[cfg(feature = "sep-0006")]
             Method::ForLoop => {
-                GraphPattern::lateral(left.pattern, in_for_loop.unwrap_or(right.pattern))
+                let right = in_for_loop.unwrap_or(right.pattern);
+                GraphPattern::lateral(
+                    left.pattern,
+                    with_known_values(&right, filters, &left.part.types).unwrap_or(right),
+                )
             }
-            Method::HashBuildLeft => GraphPattern::join(left.pattern, right.pattern, algorithm),
-            Method::HashBuildRight => GraphPattern::join(right.pattern, left.pattern, algorithm),
+            Method::HashBuildLeft { by_value } => {
+                let algorithm = algorithm(&left.part, &right.part, by_value);
+                GraphPattern::join(left.pattern, right.pattern, algorithm)
+            }
+            Method::HashBuildRight { by_value } => {
+                let algorithm = algorithm(&right.part, &left.part, by_value);
+                GraphPattern::join(right.pattern, left.pattern, algorithm)
+            }
         };
         Element {
             pattern,
@@ -664,18 +732,40 @@ impl JoinPlanner<'_> {
                 ..input
             },
         );
-        is_correct_in_for_loop(&planned, input.global_types, &left.types).then_some(planned)
+        is_correct_in_for_loop(
+            &planned,
+            input.global_types,
+            &left.types,
+            &expressions(filters),
+        )
+        .then_some(planned)
     }
 
     /// `None` if a for loop would not give the same solutions
     #[cfg(feature = "sep-0006")]
-    fn for_loop_cost(&self, right: &GraphPattern, left: &Part, input: Input<'_>) -> Option<Cost> {
-        is_correct_in_for_loop(right, input.global_types, &left.types).then(|| Cost {
-            total: self
-                .estimator
-                .estimate(&left.solutions, right, &left.types)
-                .cost,
-            start: 0.,
+    fn for_loop_cost(
+        &self,
+        right: &GraphPattern,
+        left: &Part,
+        filters: &[Filter<'_>],
+        input: Input<'_>,
+    ) -> Option<Cost> {
+        is_correct_in_for_loop(
+            right,
+            input.global_types,
+            &left.types,
+            &expressions(filters),
+        )
+        .then(|| {
+            let with_known_values = with_known_values(right, filters, &left.types);
+            let right = with_known_values.as_ref().unwrap_or(right);
+            Cost {
+                total: self
+                    .estimator
+                    .estimate(&left.solutions, right, &left.types)
+                    .cost,
+                start: 0.,
+            }
         })
     }
 
@@ -704,23 +794,36 @@ impl JoinPlanner<'_> {
         let mut output = self.plan(first, filters, input);
         let mut left = self.part(&output, filters, input);
         while let Some((right, mut expression)) = rights.pop() {
+            // What is on the right side and does not fulfil the conditions is not joined
+            let condition = expression.clone();
+            let filters = split_filter(&condition, input.types);
             #[cfg(feature = "sep-0006")]
-            let in_for_loop = self.plan_for_loop(right.clone(), &[], &left, input);
-            let right_pattern = self.plan(right, &[], input);
-            let right = self.part(&right_pattern, &[], input);
-            let has_keys = right.has_key_in(&left.types);
+            let filters = without_conditions_of(slice::from_ref(&right), &filters);
+            left.filtered = vec![false; filters.len()];
+            #[cfg(feature = "sep-0006")]
+            let in_for_loop = self.plan_for_loop(right.clone(), &filters, &left, input);
+            let right_pattern = self.plan(right, &filters, input);
+            let right = self.part(&right_pattern, &filters, input);
+            let comparison = left.comparison_with(&right, &filters);
             let mut solutions = left.solutions.clone();
-            solutions.left_join(&right.alone);
-            let hash_join = Cost {
-                total: right
-                    .solutions
-                    .hash_join_cost(&left.solutions, input.solutions, has_keys)
-                    + solutions.size,
-                start: right.solutions.hash_join_start(input.solutions),
-            };
+            solutions.left_join(&right.alone, left.share_with(&right, &filters));
+            let (hash_join, by_value) = hash_join_cost(
+                &right.solutions,
+                &left.solutions,
+                left.solutions.size_with(&right.alone),
+                right.has_key_in(&left.types),
+                comparison.as_ref(),
+                input,
+            );
+            let equal_values = comparison.filter(|_| by_value).map(Into::into);
             #[cfg(feature = "sep-0006")]
             let in_for_loop = in_for_loop
-                .and_then(|pattern| Some((self.for_loop_cost(&pattern, &left, input)?, pattern)))
+                .and_then(|pattern| {
+                    Some((
+                        self.for_loop_cost(&pattern, &left, &filters, input)?,
+                        pattern,
+                    ))
+                })
                 .filter(|(cost, _)| cost.compare(&hash_join, input).is_le());
             #[cfg(feature = "sep-0006")]
             if let Some((cost, in_for_loop)) = in_for_loop {
@@ -778,7 +881,7 @@ impl JoinPlanner<'_> {
                 output,
                 right_pattern,
                 expression,
-                LeftJoinAlgorithm::HashBuildRightProbeLeft { keys },
+                LeftJoinAlgorithm::HashBuildRightProbeLeft { keys, equal_values },
             );
         }
         output
@@ -806,7 +909,7 @@ impl JoinPlanner<'_> {
                 start: right.solutions.hash_join_start(input.solutions),
             };
             if self
-                .for_loop_cost(&in_for_loop, &left, input)
+                .for_loop_cost(&in_for_loop, &left, &[], input)
                 .is_some_and(|cost| cost.compare(&hash_join, input).is_le())
             {
                 let right = Optimizer::push_filters(in_for_loop, Vec::new(), &left.types);
@@ -826,8 +929,38 @@ impl Part {
         self.keys.iter().any(|id| types.is_bound(*id))
     }
 
-    /// How many solutions the join gives, with the filters that it makes possible
-    fn size_with(&self, right: &Self, filters: &[Filter<'_>]) -> f64 {
+    /// If they share a variable or if a filter compares a value of each of them
+    fn is_connected_to(&self, other: &Self, filters: &[Filter<'_>]) -> bool {
+        other.has_key_in(&self.types) || self.comparisons_with(other, filters).next().is_some()
+    }
+
+    /// If a filter compares one of the variables with something that this part does not have
+    #[cfg(feature = "sep-0006")]
+    fn is_compared(&self, filters: &[Filter<'_>]) -> bool {
+        filters
+            .iter()
+            .zip(&self.filtered)
+            .any(|(filter, filtered)| {
+                !filtered
+                    && filter.equal_values.as_ref().is_some_and(|sides| {
+                        sides.iter().any(|side| {
+                            matches!(side.expression, Expression::Variable(_))
+                                && self.has_value(side)
+                        })
+                    })
+            })
+    }
+
+    fn has_value(&self, side: &Side<'_>) -> bool {
+        side.variables.iter().all(|id| self.types.is_bound(*id))
+    }
+
+    /// The filters that the join makes possible
+    fn filters_with<'a, 'b>(
+        &self,
+        right: &Self,
+        filters: &'a [Filter<'b>],
+    ) -> impl Iterator<Item = &'a Filter<'b>> {
         filters
             .iter()
             .zip(self.filtered.iter().zip(&right.filtered))
@@ -837,14 +970,62 @@ impl Part {
                     && (filter.variables.iter())
                         .all(|id| self.types.is_bound(*id) || right.types.is_bound(*id))
             })
-            .fold(
-                self.solutions.size_with(&right.alone),
-                |size, (filter, _)| {
-                    let left_share = self.solutions.share(filter.expression, &self.types);
-                    let right_share = right.alone.share(filter.expression, &right.types);
-                    size * left_share.min(right_share)
-                },
-            )
+            .map(|(filter, _)| filter)
+    }
+
+    /// The filters that compare a value of this part with one of the other part, which are returned in this order
+    fn comparisons_with<'a, 'b>(
+        &self,
+        right: &Self,
+        filters: &'a [Filter<'b>],
+    ) -> impl Iterator<Item = (&'a Filter<'b>, &'a Side<'b>, &'a Side<'b>)> {
+        filters
+            .iter()
+            .zip(self.filtered.iter().zip(&right.filtered))
+            .filter_map(|(filter, (left_filtered, right_filtered))| {
+                let [a, b] = filter.equal_values.as_ref()?;
+                if *left_filtered || *right_filtered {
+                    None
+                } else if self.has_value(a) && right.has_value(b) {
+                    Some((filter, a, b))
+                } else if self.has_value(b) && right.has_value(a) {
+                    Some((filter, b, a))
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// The one of these filters that is true for the fewest solutions
+    fn comparison_with<'a>(&self, right: &Self, filters: &[Filter<'a>]) -> Option<Comparison<'a>> {
+        self.comparisons_with(right, filters)
+            .map(|(filter, a, b)| {
+                let values = self.solutions.values_of(a.expression, &self.types);
+                let other_values = right.alone.values_of(b.expression, &right.types);
+                Comparison {
+                    left: a.expression,
+                    right: b.expression,
+                    is_same_term: matches!(filter.expression, Expression::SameTerm(..)),
+                    share: values.share_of_join(other_values),
+                }
+            })
+            .min_by(|a, b| a.share.total_cmp(&b.share))
+    }
+
+    /// The share of the joined solutions that stay with the filters that the join makes possible
+    fn share_with(&self, right: &Self, filters: &[Filter<'_>]) -> f64 {
+        self.filters_with(right, filters)
+            .map(|filter| {
+                let left_share = self.solutions.share(filter.expression, &self.types);
+                let right_share = right.alone.share(filter.expression, &right.types);
+                left_share.min(right_share)
+            })
+            .product()
+    }
+
+    /// How many solutions the join gives, with the filters that it makes possible
+    fn size_with(&self, right: &Self, filters: &[Filter<'_>]) -> f64 {
+        self.solutions.size_with(&right.alone) * self.share_with(right, filters)
     }
 
     fn filter(&mut self, filters: &[Filter<'_>]) {
@@ -858,6 +1039,46 @@ impl Part {
             }
         }
     }
+}
+
+impl From<Comparison<'_>> for Box<EqualValues> {
+    fn from(comparison: Comparison<'_>) -> Self {
+        Self::new(EqualValues {
+            left: comparison.left.clone(),
+            right: comparison.right.clone(),
+            is_same_term: comparison.is_same_term,
+        })
+    }
+}
+
+/// The cost of a hash join, and if the solutions should also be found by the values that a filter compares.
+///
+/// `size` is how many solutions there are without the filters.
+fn hash_join_cost(
+    build: &Estimate,
+    probe: &Estimate,
+    size: f64,
+    has_keys: bool,
+    comparison: Option<&Comparison<'_>>,
+    input: Input<'_>,
+) -> (Cost, bool) {
+    let start = build.hash_join_start(input.solutions);
+    let by_keys = Cost {
+        total: build.hash_join_cost(probe, input.solutions, has_keys) + size,
+        start,
+    };
+    if let Some(comparison) = comparison {
+        let by_value = Cost {
+            total: build.hash_join_cost(probe, input.solutions, true)
+                + build.values_cost(probe)
+                + size * comparison.share,
+            start,
+        };
+        if by_value.compare(&by_keys, input).is_lt() {
+            return (by_value, true);
+        }
+    }
+    (by_keys, false)
 }
 
 struct Cost {
@@ -880,17 +1101,17 @@ impl Cost {
     }
 }
 
-/// Groups the elements that are connected by the variables they share
-fn split_components(elements: &[Element]) -> Vec<Vec<usize>> {
+/// Groups the elements that are connected by the variables they share or by the filters that compare their values
+fn split_components(elements: &[Element], filters: &[Filter<'_>]) -> Vec<Vec<usize>> {
     let mut others = (0..elements.len()).collect::<Vec<_>>();
     let mut components = Vec::new();
     while !others.is_empty() {
         let mut component = vec![others.remove(0)];
         let mut position = 0;
         while let Some(element) = component.get(position).map(|i| &elements[*i]) {
-            let (connected, not_connected) = others
-                .into_iter()
-                .partition::<Vec<_>, _>(|i| elements[*i].part.has_key_in(&element.part.types));
+            let (connected, not_connected) = others.into_iter().partition::<Vec<_>, _>(|i| {
+                element.part.is_connected_to(&elements[*i].part, filters)
+            });
             component.extend(connected);
             others = not_connected;
             position += 1;
@@ -902,19 +1123,132 @@ fn split_components(elements: &[Element]) -> Vec<Vec<usize>> {
 }
 
 fn split_filter<'a>(expression: &'a Expression, types: &VariableTypes) -> Vec<Filter<'a>> {
-    let expressions = match expression {
-        Expression::And(expressions) => expressions.iter().collect(),
-        _ => vec![expression],
+    let side = |expression: &'a Expression| Side {
+        expression,
+        variables: (expression.used_variables().into_iter())
+            .map(|v| types.id(v))
+            .collect(),
     };
-    expressions
+    conditions(expression)
         .into_iter()
-        .map(|expression| Filter {
-            expression,
-            variables: (expression.used_variables().into_iter())
-                .map(|v| types.id(v))
-                .collect(),
+        .map(|expression| {
+            let equal_values = match expression {
+                Expression::Equal(a, b) | Expression::SameTerm(a, b)
+                    if is_repeatable(a) && is_repeatable(b) =>
+                {
+                    Some([side(a), side(b)])
+                        .filter(|sides| sides.iter().all(|side| !side.variables.is_empty()))
+                }
+                _ => None,
+            };
+            Filter {
+                expression,
+                variables: side(expression).variables,
+                equal_values,
+            }
         })
         .collect()
+}
+
+#[cfg(feature = "sep-0006")]
+fn expressions<'a>(filters: &[Filter<'a>]) -> Vec<&'a Expression> {
+    filters.iter().map(|filter| filter.expression).collect()
+}
+
+/// Without the filters that one of the patterns also has inside.
+/// There it is another one: it can't use the variables that are only bound outside, even in a for loop.
+#[cfg(feature = "sep-0006")]
+fn without_conditions_of<'a>(patterns: &[GraphPattern], filters: &[Filter<'a>]) -> Vec<Filter<'a>> {
+    filters
+        .iter()
+        .filter(|filter| !(patterns.iter()).any(|p| has_condition(p, filter.expression)))
+        .cloned()
+        .collect()
+}
+
+fn is_quad_pattern_or_path(pattern: &GraphPattern) -> bool {
+    matches!(
+        pattern,
+        GraphPattern::QuadPattern { .. } | GraphPattern::Path { .. }
+    )
+}
+
+/// Adds the filters that tell the value of a variable of a quad pattern or of a path if this value is already known,
+/// so that only what has this value is read. `types` are the ones of the variables that are already bound.
+///
+/// `None` if there is no such filter.
+fn with_known_values(
+    pattern: &GraphPattern,
+    filters: &[Filter<'_>],
+    types: &VariableTypes,
+) -> Option<GraphPattern> {
+    let (inner, old_conditions) = match pattern {
+        GraphPattern::Filter { inner, expression } => (&**inner, conditions(expression)),
+        _ => (pattern, Vec::new()),
+    };
+    if !is_quad_pattern_or_path(inner) {
+        return None;
+    }
+    let is_bound = |variable| types.is_bound(types.id(variable));
+    let new_conditions = filters
+        .iter()
+        .map(|filter| filter.expression)
+        .filter(|condition| {
+            !old_conditions.contains(condition)
+                && known_value(inner, condition).is_some_and(|known| {
+                    !is_bound(known.variable)
+                        && known
+                            .values
+                            .iter()
+                            .all(|value| value.used_variables().into_iter().all(is_bound))
+                })
+        })
+        .collect::<Vec<_>>();
+    if new_conditions.is_empty() {
+        return None;
+    }
+    Some(GraphPattern::filter(
+        inner.clone(),
+        Expression::and_all(old_conditions.into_iter().chain(new_conditions).cloned()),
+    ))
+}
+
+/// If one of the filters inside of the pattern has this condition
+#[cfg(feature = "sep-0006")]
+fn has_condition(pattern: &GraphPattern, condition: &Expression) -> bool {
+    match pattern {
+        GraphPattern::Values { .. }
+        | GraphPattern::QuadPattern { .. }
+        | GraphPattern::Path { .. }
+        | GraphPattern::Service { .. } => false,
+        GraphPattern::Filter { inner, expression } => {
+            conditions(expression).contains(&condition) || has_condition(inner, condition)
+        }
+        GraphPattern::LeftJoin {
+            left,
+            right,
+            expression,
+            ..
+        } => {
+            conditions(expression).contains(&condition)
+                || has_condition(left, condition)
+                || has_condition(right, condition)
+        }
+        GraphPattern::Join { left, right, .. }
+        | GraphPattern::Lateral { left, right }
+        | GraphPattern::Minus { left, right, .. } => {
+            has_condition(left, condition) || has_condition(right, condition)
+        }
+        GraphPattern::Union { inner } => inner.iter().any(|i| has_condition(i, condition)),
+        GraphPattern::Extend { inner, .. }
+        | GraphPattern::Graph { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Distinct { inner }
+        | GraphPattern::Reduced { inner }
+        | GraphPattern::Slice { inner, .. }
+        | GraphPattern::Project { inner, .. }
+        | GraphPattern::Group { inner, .. } => has_condition(inner, condition),
+    }
 }
 
 /// If there are several ways to evaluate the pattern

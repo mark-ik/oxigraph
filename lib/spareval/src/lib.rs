@@ -12,11 +12,15 @@ mod error;
 mod eval;
 mod expression;
 mod limits;
+mod lookup;
+#[cfg(feature = "sep-0006")]
+mod lookup_join;
 mod model;
 mod rows;
 mod service;
 mod sort;
 mod update;
+mod values;
 
 use crate::bnode_scope::scope_blank_node_labels;
 #[cfg(feature = "sparql-12")]

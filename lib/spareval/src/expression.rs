@@ -1929,7 +1929,7 @@ fn compile_pattern(pattern: &str, flags: Option<&str>) -> Option<Regex> {
 }
 
 /// Equality operator (=)
-fn equals(a: &ExpressionTerm, b: &ExpressionTerm) -> Option<bool> {
+pub fn equals(a: &ExpressionTerm, b: &ExpressionTerm) -> Option<bool> {
     match a {
         ExpressionTerm::NamedNode(_)
         | ExpressionTerm::BlankNode(_)

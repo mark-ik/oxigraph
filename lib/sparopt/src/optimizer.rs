@@ -3,16 +3,14 @@ use crate::algebra::{AggregateExpression, MinusAlgorithm};
 use crate::algebra::{Expression, GraphPattern, OrderExpression};
 use crate::estimate::Statistics;
 use crate::join_planner::plan_joins;
+#[cfg(feature = "sep-0006")]
+use crate::known_values::{conditions, split_known_values};
 use crate::type_inference::{
     VariableType, VariableTypes, infer_expression_type, infer_graph_pattern_types,
 };
 use oxrdf::Variable;
-use spargebra::algebra::Function;
-#[cfg(feature = "sep-0006")]
-use spargebra::algebra::PropertyPathExpression;
-#[cfg(feature = "sep-0006")]
-use spargebra::term::GroundTermPattern;
-use spargebra::term::NamedNodePattern;
+use spargebra::algebra::{Function, PropertyPathExpression};
+use spargebra::term::{GroundTermPattern, NamedNodePattern};
 
 pub struct Optimizer;
 
@@ -363,12 +361,15 @@ impl Optimizer {
                     let (right_filters, remaining_filters) = filters.into_iter().partition(|f| {
                         others.is_empty() || are_all_expression_variables_bound(f, &types)
                     });
-                    let right = Self::push_filters(right, right_filters, &left_types);
-                    output = if let GraphPattern::Filter { inner, expression } = right {
-                        // We prefer to have filter out of the lateral rather than inside the right part
-                        GraphPattern::filter(GraphPattern::lateral(output, *inner), expression)
-                    } else {
-                        GraphPattern::lateral(output, right)
+                    output = match Self::push_filters(right, right_filters, &left_types) {
+                        // We prefer to have filter out of the lateral rather than inside the right part.
+                        // But the ones that tell what the right part has to read are only useful there.
+                        GraphPattern::Filter { inner, expression }
+                            if split_known_values(&inner, &expression).0.is_empty() =>
+                        {
+                            GraphPattern::filter(GraphPattern::lateral(output, *inner), expression)
+                        }
+                        right => GraphPattern::lateral(output, right),
                     };
                     filters = remaining_filters;
                     left_types = types;
@@ -829,11 +830,15 @@ impl Optimizer {
 
 /// If evaluating the pattern with the variables of an entry solution already bound
 /// returns the same solutions as evaluating it without them and then joining with the entry solution.
+///
+/// `known_conditions` are fulfilled by the joined solutions that are of interest, and filter the pattern already.
+/// So they are allowed to use the variables of the entry.
 #[cfg(feature = "sep-0006")]
 pub fn is_correct_in_for_loop(
     pattern: &GraphPattern,
     global_input_types: &VariableTypes,
     entry_types: &VariableTypes,
+    known_conditions: &[&Expression],
 ) -> bool {
     let is_unbound_in_entry = |v: &Variable| entry_types.get(v) == VariableType::UNDEF;
     match pattern {
@@ -851,8 +856,8 @@ pub fn is_correct_in_for_loop(
                 || all_used_variables(pattern, is_unbound_in_entry)
         }
         GraphPattern::Join { left, right, .. } => {
-            is_correct_in_for_loop(left, global_input_types, entry_types)
-                && is_correct_in_for_loop(right, global_input_types, entry_types)
+            is_correct_in_for_loop(left, global_input_types, entry_types, known_conditions)
+                && is_correct_in_for_loop(right, global_input_types, entry_types, known_conditions)
         }
         GraphPattern::Lateral { .. } => {
             // We flatten the operation to not do again and again the inference on the left side
@@ -862,13 +867,13 @@ pub fn is_correct_in_for_loop(
                 first = left;
                 others.push(&**right);
             }
-            if !is_correct_in_for_loop(first, global_input_types, entry_types) {
+            if !is_correct_in_for_loop(first, global_input_types, entry_types, known_conditions) {
                 return false;
             }
             let mut input_types = global_input_types.clone();
             for other in others.into_iter().rev() {
                 input_types = infer_graph_pattern_types(first, input_types);
-                if !is_correct_in_for_loop(other, &input_types, entry_types) {
+                if !is_correct_in_for_loop(other, &input_types, entry_types, known_conditions) {
                     return false;
                 }
                 first = other;
@@ -881,8 +886,8 @@ pub fn is_correct_in_for_loop(
             expression,
             ..
         } => {
-            if !is_correct_in_for_loop(left, global_input_types, entry_types)
-                || !is_correct_in_for_loop(right, global_input_types, entry_types)
+            if !is_correct_in_for_loop(left, global_input_types, entry_types, known_conditions)
+                || !is_correct_in_for_loop(right, global_input_types, entry_types, known_conditions)
             {
                 return false;
             }
@@ -904,8 +909,8 @@ pub fn is_correct_in_for_loop(
         } => {
             // Without keys, we need to know at evaluation time if both sides bind a same variable and the entry variables would count
             (!keys.is_empty() || !entry_types.has_bound_variables())
-                && is_correct_in_for_loop(left, global_input_types, entry_types)
-                && is_correct_in_for_loop(right, global_input_types, entry_types)
+                && is_correct_in_for_loop(left, global_input_types, entry_types, known_conditions)
+                && is_correct_in_for_loop(right, global_input_types, entry_types, known_conditions)
                 && !might_entry_hide_matches(
                     &infer_graph_pattern_types(left, global_input_types.clone()),
                     right,
@@ -915,14 +920,14 @@ pub fn is_correct_in_for_loop(
         }
         GraphPattern::Union { inner } => inner
             .iter()
-            .all(|i| is_correct_in_for_loop(i, global_input_types, entry_types)),
+            .all(|i| is_correct_in_for_loop(i, global_input_types, entry_types, known_conditions)),
         GraphPattern::Filter { inner, expression } => {
-            is_correct_in_for_loop(inner, global_input_types, entry_types)
-                && is_expression_correct_in_for_loop(
-                    expression,
-                    &infer_graph_pattern_types(inner, global_input_types.clone()),
-                    entry_types,
-                )
+            let inner_types = infer_graph_pattern_types(inner, global_input_types.clone());
+            is_correct_in_for_loop(inner, global_input_types, entry_types, known_conditions)
+                && conditions(expression).into_iter().all(|condition| {
+                    known_conditions.contains(&condition)
+                        || is_expression_correct_in_for_loop(condition, &inner_types, entry_types)
+                })
         }
         GraphPattern::Extend {
             inner,
@@ -930,7 +935,7 @@ pub fn is_correct_in_for_loop(
             variable,
         } => {
             is_unbound_in_entry(variable)
-                && is_correct_in_for_loop(inner, global_input_types, entry_types)
+                && is_correct_in_for_loop(inner, global_input_types, entry_types, known_conditions)
                 && is_expression_correct_in_for_loop(
                     expression,
                     &infer_graph_pattern_types(inner, global_input_types.clone()),
@@ -938,24 +943,24 @@ pub fn is_correct_in_for_loop(
                 )
         }
         GraphPattern::Graph { inner, graph_name } => {
-            is_correct_in_for_loop(inner, global_input_types, entry_types)
+            is_correct_in_for_loop(inner, global_input_types, entry_types, known_conditions)
                 && is_named_node_pattern_unbound(graph_name, entry_types)
         }
         GraphPattern::Service { name, .. } => is_named_node_pattern_unbound(name, entry_types),
         GraphPattern::OrderBy { inner, .. } | GraphPattern::Reduced { inner } => {
-            is_correct_in_for_loop(inner, global_input_types, entry_types)
+            is_correct_in_for_loop(inner, global_input_types, entry_types, known_conditions)
         }
         GraphPattern::Distinct { inner } => {
             // Two solutions might become the same if the entry binds a variable that is not always bound
             let inner_types = infer_graph_pattern_types(inner, global_input_types.clone());
-            is_correct_in_for_loop(inner, global_input_types, entry_types)
+            is_correct_in_for_loop(inner, global_input_types, entry_types, known_conditions)
                 && all_used_variables(inner, |v| {
                     let t = inner_types.get(v);
                     is_unbound_in_entry(v) || !t.undef || t == VariableType::UNDEF
                 })
         }
         GraphPattern::Slice { inner, .. } => {
-            is_correct_in_for_loop(inner, global_input_types, entry_types)
+            is_correct_in_for_loop(inner, global_input_types, entry_types, known_conditions)
                 && all_used_variables(inner, is_unbound_in_entry)
         }
         GraphPattern::Project { inner, variables } => {
@@ -964,6 +969,7 @@ pub fn is_correct_in_for_loop(
                 inner,
                 &global_input_types.restricted_to(variables),
                 &entry_types.restricted_to(variables),
+                known_conditions,
             )
         }
         GraphPattern::Group {
@@ -973,7 +979,7 @@ pub fn is_correct_in_for_loop(
         } => {
             // The entry variables can only remove complete groups
             let inner_types = infer_graph_pattern_types(inner, global_input_types.clone());
-            is_correct_in_for_loop(inner, global_input_types, entry_types)
+            is_correct_in_for_loop(inner, global_input_types, entry_types, known_conditions)
                 && all_used_variables(inner, |v| {
                     is_unbound_in_entry(v) || variables.contains(v) && !inner_types.get(v).undef
                 })
@@ -1020,8 +1026,7 @@ fn is_named_node_pattern_unbound(pattern: &NamedNodePattern, types: &VariableTyp
     }
 }
 
-#[cfg(feature = "sep-0006")]
-fn can_match_zero_length_path(path: &PropertyPathExpression) -> bool {
+pub fn can_match_zero_length_path(path: &PropertyPathExpression) -> bool {
     match path {
         PropertyPathExpression::NamedNode(_) | PropertyPathExpression::NegatedPropertySet(_) => {
             false
@@ -1185,13 +1190,12 @@ fn is_expression_correct_in_for_loop(
         Expression::Exists(inner) => {
             all_used_variables(inner, |v| {
                 !input_types.get(v).undef || entry_types.get(v) == VariableType::UNDEF
-            }) && is_correct_in_for_loop(inner, input_types, entry_types)
+            }) && is_correct_in_for_loop(inner, input_types, entry_types, &[])
         }
     }
 }
 
-#[cfg(feature = "sep-0006")]
-fn is_ground(pattern: &GroundTermPattern) -> bool {
+pub fn is_ground(pattern: &GroundTermPattern) -> bool {
     match pattern {
         GroundTermPattern::NamedNode(_) | GroundTermPattern::Literal(_) => true,
         GroundTermPattern::Variable(_) => false,

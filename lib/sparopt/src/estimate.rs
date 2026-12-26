@@ -1,11 +1,15 @@
-use crate::algebra::{Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm, MinusAlgorithm};
+use crate::algebra::{
+    EqualValues, Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm, MinusAlgorithm,
+};
+use crate::known_values::{KnownValue, is_applied, split_known_values};
 use crate::type_inference::VariableTypes;
 use oxrdf::vocab::rdf;
-use oxrdf::{GraphName, Term};
+use oxrdf::{GraphName, Term, Variable};
 #[cfg(feature = "sparql-12")]
 use oxrdf::{NamedOrBlankNode, Triple};
 use spargebra::algebra::{Function, PropertyPathExpression};
 use spargebra::term::{GroundTermPattern, NamedNodePattern};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Add, AddAssign, Mul};
@@ -211,8 +215,12 @@ const LOOKUP: f64 = 10.;
 const BUILD: f64 = 3.;
 /// To find the solutions kept in memory that have the same keys
 const PROBE: f64 = 2.;
+/// To compute a value to find what is equal to it
+const VALUE: f64 = 3.;
 /// To ask another endpoint
 const SERVICE: f64 = 1_000_000.;
+/// How many of the constants that a variable might be equal to are looked up
+const MAX_CONSTANTS: usize = 32;
 
 /// What is expected of some solutions
 #[derive(Clone, Debug)]
@@ -247,7 +255,7 @@ impl Values {
     ///
     /// The side with fewer values is expected to only have values that the other side has too,
     /// and the values that a lot of solutions have on one side to be the ones that have a lot on the other side.
-    fn share_of_join(self, other: Self) -> f64 {
+    pub fn share_of_join(self, other: Self) -> f64 {
         (self.skew.min(other.skew).max(1.) / self.different.max(other.different).max(1.)).min(1.)
     }
 }
@@ -369,17 +377,21 @@ impl Estimate {
         self.limit_values();
     }
 
-    /// Same as [`join_from`](Self::join_from) but the solutions that have nothing to join with stay
-    pub fn left_join_from(&mut self, other: &Self, input: &Self) {
+    /// Same as [`join_from`](Self::join_from) but the solutions that have nothing to join with stay.
+    /// Only a share of the other ones does.
+    fn left_join_from(&mut self, other: &Self, input: &Self, share: f64) {
         let left = self.clone();
         self.join_from(other, input);
+        self.keep(share);
         self.keep_all_of(&left);
     }
 
-    /// Same as [`join`](Self::join) but the solutions that have nothing to join with stay
-    pub fn left_join(&mut self, pattern: &Self) {
+    /// Same as [`join`](Self::join) but the solutions that have nothing to join with stay.
+    /// Only a share of the other ones does.
+    pub fn left_join(&mut self, pattern: &Self, share: f64) {
         let left = self.clone();
         self.join(pattern);
+        self.keep(share);
         self.keep_all_of(&left);
     }
 
@@ -388,6 +400,11 @@ impl Estimate {
         for (id, values) in left.bound() {
             self.set_values(id, values);
         }
+    }
+
+    /// What it costs more if a hash join also computes a value of each solution
+    pub fn values_cost(&self, probe: &Self) -> f64 {
+        finite((self.size + probe.size) * VALUE)
     }
 
     /// The cost of a hash join with these solutions in memory. Without keys all of them are compared.
@@ -453,14 +470,9 @@ impl Estimate {
             // Nothing is known about EXISTS
             Expression::Not(inner) if matches!(**inner, Expression::Exists(_)) => 1.,
             Expression::Not(inner) => (1. - self.share(inner, ids)).max(FEW),
-            Expression::Equal(left, right) | Expression::SameTerm(left, right) => {
-                let values = |e: &Expression| match e {
-                    Expression::NamedNode(_) | Expression::Literal(_) => Values::even(1.),
-                    Expression::Variable(variable) => self.values(ids.id(variable)),
-                    _ => Values::even(1. / FEW),
-                };
-                values(left).share_of_join(values(right))
-            }
+            Expression::Equal(left, right) | Expression::SameTerm(left, right) => self
+                .values_of(left, ids)
+                .share_of_join(self.values_of(right, ids)),
             Expression::Greater(..)
             | Expression::GreaterOrEqual(..)
             | Expression::Less(..)
@@ -475,6 +487,50 @@ impl Estimate {
             ) => FEW,
             _ => 1.,
         }
+    }
+
+    /// The values of an expression
+    pub fn values_of(&self, expression: &Expression, ids: &VariableTypes) -> Values {
+        const SOME: f64 = 10.;
+        match expression {
+            Expression::NamedNode(_) | Expression::Literal(_) => Values::even(1.),
+            Expression::Variable(variable) => self.values(ids.id(variable)),
+            // They nearly always have other values for other arguments
+            Expression::FunctionCall(
+                Function::Str
+                | Function::LCase
+                | Function::UCase
+                | Function::Iri
+                | Function::Concat
+                | Function::Replace
+                | Function::StrBefore
+                | Function::StrAfter
+                | Function::Custom(_),
+                arguments,
+            ) => self.values_of_each(arguments, ids),
+            Expression::Add(left, right)
+            | Expression::Subtract(left, right)
+            | Expression::Multiply(left, right)
+            | Expression::Divide(left, right) => self.values_of_each([&**left, &**right], ids),
+            Expression::UnaryPlus(inner) | Expression::UnaryMinus(inner) => {
+                self.values_of(inner, ids)
+            }
+            _ => Values::even(SOME),
+        }
+    }
+
+    fn values_of_each<'a>(
+        &self,
+        expressions: impl IntoIterator<Item = &'a Expression>,
+        ids: &VariableTypes,
+    ) -> Values {
+        let mut all = Values::even(1.);
+        for expression in expressions {
+            let values = self.values_of(expression, ids);
+            all.different = product(all.different, values.different).min(self.size);
+            all.skew = all.skew.max(values.skew);
+        }
+        all
     }
 }
 
@@ -580,12 +636,20 @@ impl Estimator<'_> {
                 right,
                 algorithm,
             } => {
-                let JoinAlgorithm::HashBuildLeftProbeRight { keys } = algorithm;
+                let JoinAlgorithm::HashBuildLeftProbeRight { keys, equal_values } = algorithm;
+                let equal_values = equal_values.as_deref();
                 let start = input.without_cost();
                 let mut output = self.estimate(&start, left, ids);
                 let right = self.estimate(&start, right, ids);
-                let cost = output.hash_join_cost(&right, input, !keys.is_empty());
+                let has_keys = !keys.is_empty() || equal_values.is_some();
+                let mut cost = output.hash_join_cost(&right, input, has_keys);
+                let mut share = 1.;
+                if let Some(equal_values) = equal_values {
+                    cost += output.values_cost(&right);
+                    share = share_of_equal(equal_values, &output, &right, ids);
+                }
                 output.join_from(&right, input);
+                output.keep(share);
                 output.cost = finite(input.cost + cost + output.size);
                 output
             }
@@ -605,12 +669,19 @@ impl Estimator<'_> {
                     output.keep_all_of(input);
                     return output;
                 }
-                let LeftJoinAlgorithm::HashBuildRightProbeLeft { keys } = algorithm;
+                let LeftJoinAlgorithm::HashBuildRightProbeLeft { keys, equal_values } = algorithm;
+                let equal_values = equal_values.as_deref();
                 let start = input.without_cost();
                 let mut output = self.estimate(&start, left, ids);
                 let right = self.estimate(&start, right, ids);
-                let cost = right.hash_join_cost(&output, input, !keys.is_empty());
-                output.left_join_from(&right, input);
+                let has_keys = !keys.is_empty() || equal_values.is_some();
+                let mut cost = right.hash_join_cost(&output, input, has_keys);
+                let mut share = 1.;
+                if let Some(equal_values) = equal_values {
+                    cost += right.values_cost(&output);
+                    share = share_of_equal(equal_values, &output, &right, ids);
+                }
+                output.left_join_from(&right, input, share);
                 output.cost = finite(input.cost + cost + output.size);
                 output
             }
@@ -660,8 +731,18 @@ impl Estimator<'_> {
                 output
             }
             GraphPattern::Filter { inner, expression } => {
-                let mut output = self.estimate(input, inner, ids);
-                output.keep(output.share(expression, ids));
+                let (known, others) = split_known_values(inner, expression);
+                let mut output = if known.is_empty() {
+                    self.estimate(input, inner, ids)
+                } else {
+                    self.estimate_with_known_values(input, inner, &known, ids)
+                };
+                let share = others
+                    .into_iter()
+                    .filter(|condition| !is_applied(inner, condition))
+                    .map(|condition| output.share(condition, ids))
+                    .product();
+                output.keep(share);
                 output
             }
             GraphPattern::Extend {
@@ -767,6 +848,84 @@ impl Estimator<'_> {
         let mut output = input.clone();
         output.join(&quads);
         output.add_cost(input.size * LOOKUP + output.size);
+        output
+    }
+
+    /// Estimates a quad pattern or a path of which only a part is read
+    fn estimate_with_known_values(
+        &self,
+        input: &Estimate,
+        pattern: &GraphPattern,
+        known: &[KnownValue<'_>],
+        ids: &VariableTypes,
+    ) -> Estimate {
+        let mut start = Cow::Borrowed(input);
+        let mut pattern = Cow::Borrowed(pattern);
+        let mut constants = Vec::new();
+        let mut alternatives = None;
+        let mut conditions = Vec::new();
+        for known in known {
+            let id = ids.id(known.variable);
+            match known.values[..] {
+                // It is already bound
+                _ if input.has(id) => conditions.push(known.condition),
+                [value @ (Expression::NamedNode(_) | Expression::Literal(_))] => {
+                    pattern = Cow::Owned(with_constant(&pattern, known.variable, value));
+                    constants.push((id, 1));
+                }
+                [value] => {
+                    let values = input.values_of(value, ids);
+                    let start = start.to_mut();
+                    start.set_values(id, values);
+                    start.add_cost(input.size * VALUE);
+                }
+                _ if is_subject_known(&pattern, input, ids) => conditions.push(known.condition),
+                _ => {
+                    alternatives = Some(known);
+                    constants.push((id, known.values.len()));
+                }
+            }
+        }
+        let mut output = if let Some(alternatives) = alternatives {
+            let read = &alternatives.values[..alternatives.values.len().min(MAX_CONSTANTS)];
+            let one = start.without_cost();
+            let mut output = one.clone();
+            output.size = 0.;
+            for value in read {
+                let pattern = with_constant(&pattern, alternatives.variable, value);
+                let part = self.estimate(&one, &pattern, ids);
+                output.size += part.size;
+                output.add_cost(part.cost);
+                for (id, values) in part.bound() {
+                    let old = output.values(id);
+                    output.set_values(
+                        id,
+                        Values {
+                            different: if input.has(id) {
+                                old.different.max(values.different)
+                            } else {
+                                old.different + values.different
+                            },
+                            skew: old.skew.max(values.skew),
+                        },
+                    );
+                }
+            }
+            let not_read = to_float(alternatives.values.len()) / to_float(read.len());
+            output.size = product(output.size, not_read);
+            output.cost = finite(start.cost + output.cost * not_read);
+            output
+        } else {
+            self.estimate(&start, &pattern, ids)
+        };
+        for (id, different) in constants {
+            output.set_values(id, Values::even(to_float(different)));
+        }
+        output.limit_values();
+        let share = (conditions.into_iter())
+            .map(|condition| output.share(condition, ids))
+            .product();
+        output.keep(share);
         output
     }
 
@@ -936,6 +1095,67 @@ impl Estimator<'_> {
             }
             PropertyPathExpression::ZeroOrOne(path) => with_nodes(self.pairs(path, start, end)),
         }
+    }
+}
+
+/// The share of the pairs of solutions that have equal values
+fn share_of_equal(
+    equal_values: &EqualValues,
+    left: &Estimate,
+    right: &Estimate,
+    ids: &VariableTypes,
+) -> f64 {
+    left.values_of(&equal_values.left, ids)
+        .share_of_join(right.values_of(&equal_values.right, ids))
+}
+
+/// Replaces a variable of a quad pattern or of a path
+fn with_constant(pattern: &GraphPattern, variable: &Variable, value: &Expression) -> GraphPattern {
+    let term = |pattern: &GroundTermPattern| match pattern {
+        GroundTermPattern::Variable(v) if v == variable => match value {
+            Expression::NamedNode(value) => value.clone().into(),
+            Expression::Literal(value) => value.clone().into(),
+            _ => pattern.clone(),
+        },
+        _ => pattern.clone(),
+    };
+    let name = |pattern: &NamedNodePattern| match (pattern, value) {
+        (NamedNodePattern::Variable(v), Expression::NamedNode(value)) if v == variable => {
+            value.clone().into()
+        }
+        _ => pattern.clone(),
+    };
+    match pattern {
+        GraphPattern::QuadPattern {
+            subject,
+            predicate,
+            object,
+            graph_name,
+        } => GraphPattern::QuadPattern {
+            subject: term(subject),
+            predicate: name(predicate),
+            object: term(object),
+            graph_name: graph_name.as_ref().map(name),
+        },
+        GraphPattern::Path {
+            subject,
+            path,
+            object,
+        } => GraphPattern::Path {
+            subject: term(subject),
+            path: path.clone(),
+            object: term(object),
+        },
+        _ => pattern.clone(),
+    }
+}
+
+fn is_subject_known(pattern: &GraphPattern, input: &Estimate, ids: &VariableTypes) -> bool {
+    match pattern {
+        GraphPattern::QuadPattern { subject, .. } | GraphPattern::Path { subject, .. } => {
+            is_known(subject, input, ids)
+        }
+        _ => false,
     }
 }
 

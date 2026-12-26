@@ -2,10 +2,12 @@
 
 use crate::error::QueryEvaluationError;
 use crate::eval::InternalTuple;
+use crate::expression::ExpressionEvaluator;
 use crate::limits::{Limits, UsedMemory};
+use crate::values::ValueHash;
 use rustc_hash::FxHasher;
 use std::hash::{Hash, Hasher};
-use std::mem::replace;
+use std::mem::{replace, take};
 
 const ROWS_PER_PIECE: usize = 1024;
 /// A hash table of this size is not made larger but split, because that never takes long
@@ -27,8 +29,8 @@ struct Piece<T> {
     cells: Vec<Option<T>>,
     /// Number of cells of each row. The end of the shorter rows is unbound.
     width: usize,
-    /// The group of each row, 0 if there are not enough elements
-    groups: Vec<u32>,
+    /// The group or the hash of each row, 0 if there are not enough elements
+    numbers: Vec<u32>,
 }
 
 impl<T: Clone> Rows<T> {
@@ -58,7 +60,7 @@ impl<T: Clone> Rows<T> {
             self.pieces.push(Piece {
                 cells: Vec::with_capacity(capacity),
                 width: row.len(),
-                groups: Vec::new(),
+                numbers: Vec::new(),
             });
         }
         let piece = self.pieces.last_mut().unwrap();
@@ -72,14 +74,18 @@ impl<T: Clone> Rows<T> {
         self.memory.add_growth(&piece.cells, capacity)
     }
 
-    fn push_in_group(&mut self, group: u32, row: &[Option<T>]) -> Result<(), QueryEvaluationError> {
+    fn push_with_number(
+        &mut self,
+        number: u32,
+        row: &[Option<T>],
+    ) -> Result<(), QueryEvaluationError> {
         self.push(row)?;
-        if group > 0 {
-            let groups = &mut self.pieces.last_mut().unwrap().groups;
-            let capacity = groups.capacity();
-            groups.resize((self.len - 1) % ROWS_PER_PIECE, 0);
-            groups.push(group);
-            self.memory.add_growth(groups, capacity)?;
+        if number > 0 {
+            let numbers = &mut self.pieces.last_mut().unwrap().numbers;
+            let capacity = numbers.capacity();
+            numbers.resize((self.len - 1) % ROWS_PER_PIECE, 0);
+            numbers.push(number);
+            self.memory.add_growth(numbers, capacity)?;
         }
         Ok(())
     }
@@ -90,9 +96,9 @@ impl<T: Clone> Rows<T> {
         without_unbound_end(&piece.cells[start..start + piece.width])
     }
 
-    fn is_in_group(&self, group: u32, row: usize) -> bool {
-        let groups = &self.pieces[row / ROWS_PER_PIECE].groups;
-        groups.get(row % ROWS_PER_PIECE).copied().unwrap_or(0) == group
+    fn number(&self, row: usize) -> u32 {
+        let numbers = &self.pieces[row / ROWS_PER_PIECE].numbers;
+        numbers.get(row % ROWS_PER_PIECE).copied().unwrap_or(0)
     }
 }
 
@@ -116,18 +122,29 @@ fn without_unbound_end<T>(mut row: &[Option<T>]) -> &[Option<T>] {
 }
 
 /// The solutions of one side of a join, to be found by their values of the join keys
+/// and by the value of an expression that has to be equal to one on the other side
 pub struct JoinTable<T> {
     rows: Rows<T>,
     keys: Vec<usize>,
-    /// The last row for each hash, plus one
+    /// If the numbers of the rows are their hashes, with the value of the expression
+    has_values: bool,
+    /// The rows that are also found by a second hash, with it (c.f. [`ValueHash::as_float`])
+    second_hashes: Vec<(u32, u32)>,
+    /// The last entry for each hash, plus one. The rows are the first entries, the ones of `second_hashes` follow.
     last: Vec<u32>,
-    /// The row with the same hash before each row, plus one
+    /// The entry with the same hash before each entry, plus one
     previous: Vec<u32>,
 }
 
 /// The rows of a [`JoinTable`] that are still to be compared with a solution
 #[derive(Clone, Copy, Default)]
-pub struct JoinCandidates(u32);
+pub struct JoinCandidates {
+    /// The next entry, plus one
+    next: u32,
+    /// The first entry for another hash, plus one
+    others: u32,
+    with_second_hashes: bool,
+}
 
 impl<T: Clone + Hash> JoinTable<T> {
     /// Without `keys` all the rows are candidates
@@ -135,39 +152,90 @@ impl<T: Clone + Hash> JoinTable<T> {
         Self {
             rows: Rows::new(limits),
             keys: keys.into(),
+            has_values: false,
+            second_hashes: Vec::new(),
             last: Vec::new(),
             previous: Vec::new(),
         }
     }
 
-    /// To be called once
+    /// Adds the solutions and calls [`index`](Self::index).
+    ///
+    /// `value` is for [`candidates_with_value`](Self::candidates_with_value). The solutions for which it returns `None` are left out.
     pub fn fill(
         &mut self,
         solutions: impl IntoIterator<Item = Result<InternalTuple<T>, QueryEvaluationError>>,
+        value: Option<&ExpressionEvaluator<'_, InternalTuple<T>, ValueHash>>,
     ) -> Result<(), QueryEvaluationError> {
         for solution in solutions {
-            self.rows.push(solution?.values())?;
+            let solution = solution?;
+            if let Some(value) = value {
+                if let Some(value) = value(&solution) {
+                    self.push_with_value(solution.values(), value)?;
+                }
+            } else {
+                self.rows.push(solution.values())?;
+            }
         }
-        if self.keys.is_empty() || self.is_empty() {
+        self.index()
+    }
+
+    pub fn push_with_value(
+        &mut self,
+        row: &[Option<T>],
+        value: ValueHash,
+    ) -> Result<(), QueryEvaluationError> {
+        self.has_values = true;
+        if let Some(second) = value.as_float {
+            let second = (row_number(self.rows.len())?, self.hash(second, row));
+            let capacity = self.second_hashes.capacity();
+            self.second_hashes.push(second);
+            self.rows.memory.add_growth(&self.second_hashes, capacity)?;
+        }
+        self.rows.push_with_number(self.hash(value.hash, row), row)
+    }
+
+    /// To be called once, when all the rows are there
+    pub fn index(&mut self) -> Result<(), QueryEvaluationError> {
+        if self.keys.is_empty() && !self.has_values || self.is_empty() {
             return Ok(());
         }
         let rows = self.rows.len();
-        let hashes = (rows + rows / 2).next_power_of_two();
-        self.last = self.rows.memory.zeros(hashes)?;
-        self.previous = self.rows.memory.zeros(rows)?;
-        for row in 0..rows {
-            if row % ROWS_PER_PIECE == 0 {
+        let entries = rows + self.second_hashes.len();
+        let places = (entries + entries / 2).next_power_of_two();
+        self.last = self.rows.memory.zeros(places)?;
+        self.previous = self.rows.memory.zeros(entries)?;
+        for entry in 0..entries {
+            if entry % ROWS_PER_PIECE == 0 {
                 self.rows.memory.ensure_alive()?;
             }
-            let hash = self.hash(self.rows.get(row));
-            self.previous[row] = replace(&mut self.last[hash], row_number(row + 1)?);
+            let place = if entry < rows {
+                self.place(if self.has_values {
+                    self.rows.number(entry)
+                } else {
+                    self.hash(0, self.rows.get(entry))
+                })
+            } else {
+                let (row, hash) = self.second_hashes[entry - rows];
+                let place = self.place(hash);
+                if place == self.place(self.rows.number(row as usize)) {
+                    continue; // The row is already there, and it must be found only once
+                }
+                place
+            };
+            self.previous[entry] = replace(&mut self.last[place], row_number(entry + 1)?);
         }
         Ok(())
     }
 
-    fn hash(&self, row: &[Option<T>]) -> usize {
-        let values = self.keys.iter().map(|key| row.get(*key).unwrap_or(&None));
-        hash_values(0, values) as usize & (self.last.len() - 1)
+    fn hash(&self, value: u32, row: &[Option<T>]) -> u32 {
+        let keys = self.keys.iter().map(|key| row.get(*key).unwrap_or(&None));
+        hash_values(value, keys)
+    }
+
+    /// Where the entries for a hash are in `last`
+    fn place(&self, hash: u32) -> usize {
+        hash as usize & (self.last.len() - 1)
     }
 
     pub fn len(&self) -> usize {
@@ -183,21 +251,62 @@ impl<T: Clone + Hash> JoinTable<T> {
         &self,
         solution: &InternalTuple<T>,
     ) -> Result<JoinCandidates, QueryEvaluationError> {
-        Ok(JoinCandidates(if self.keys.is_empty() || self.is_empty() {
-            row_number(self.rows.len())?
-        } else {
-            self.last[self.hash(solution.values())]
-        }))
+        Ok(JoinCandidates {
+            next: if self.last.is_empty() {
+                row_number(self.rows.len())?
+            } else {
+                self.last[self.place(self.hash(0, solution.values()))]
+            },
+            ..JoinCandidates::default()
+        })
+    }
+
+    /// The rows that might be compatible with the solution and have an equal value
+    pub fn candidates_with_value(
+        &self,
+        solution: &InternalTuple<T>,
+        value: ValueHash,
+    ) -> JoinCandidates {
+        if self.is_empty() {
+            return JoinCandidates::default();
+        }
+        let place = |hash| self.place(self.hash(hash, solution.values()));
+        let first = place(value.hash);
+        JoinCandidates {
+            next: self.last[first],
+            // The floats that are equal to a number that is not a float
+            others: (value.as_float.map(place))
+                .filter(|other| *other != first)
+                .map_or(0, |other| self.last[other]),
+            with_second_hashes: value.is_float,
+        }
     }
 
     pub fn next(&self, candidates: &mut JoinCandidates) -> Option<&[Option<T>]> {
-        let row = candidates.0.checked_sub(1)?;
-        candidates.0 = if self.keys.is_empty() {
-            row
-        } else {
-            self.previous[row as usize]
-        };
+        if self.has_values {
+            return self.next_with_value(candidates);
+        }
+        let row = candidates.next.checked_sub(1)?;
+        // Without keys every row is one
+        candidates.next = self.previous.get(row as usize).copied().unwrap_or(row);
         Some(self.rows.get(row as usize))
+    }
+
+    fn next_with_value(&self, candidates: &mut JoinCandidates) -> Option<&[Option<T>]> {
+        loop {
+            if candidates.next == 0 {
+                candidates.next = take(&mut candidates.others);
+            }
+            let entry = candidates.next.checked_sub(1)? as usize;
+            candidates.next = self.previous[entry];
+            if entry < self.rows.len() {
+                return Some(self.rows.get(entry));
+            }
+            if candidates.with_second_hashes {
+                let (row, _) = self.second_hashes[entry - self.rows.len()];
+                return Some(self.rows.get(row as usize));
+            }
+        }
     }
 }
 
@@ -294,7 +403,7 @@ impl<T: Clone + Eq + Hash> RowSet<T> {
             self.grow(table as usize, hash)?;
         };
         let rows = &self.rows;
-        let is_equal = |number| rows.is_in_group(group, number) && rows.get(number) == row;
+        let is_equal = |number| rows.number(number) == group && rows.get(number) == row;
         match self.tables[table].find(hash, is_equal) {
             Ok(number) => Ok((number, false)),
             Err(place) => {
@@ -304,7 +413,7 @@ impl<T: Clone + Eq + Hash> RowSet<T> {
                     row: row_number(number + 1)?,
                 };
                 self.tables[table].len += 1;
-                self.rows.push_in_group(group, row)?;
+                self.rows.push_with_number(group, row)?;
                 Ok((number, true))
             }
         }
@@ -439,7 +548,7 @@ mod tests {
         ] {
             let rows = random_rows(count);
             let mut table = JoinTable::new(&keys, &limits(None));
-            table.fill(rows.iter().map(|row| Ok(tuple(row))))?;
+            table.fill(rows.iter().map(|row| Ok(tuple(row))), None)?;
             for row in random_rows(50) {
                 let with_same_keys = |other: &&[Option<u32>]| {
                     keys.iter().all(|key| {
@@ -557,7 +666,7 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
         let mut table = JoinTable::new(&[0], &Limits::new(token, None));
-        let filled = table.fill(random_rows(2000).iter().map(|row| Ok(tuple(row))));
+        let filled = table.fill(random_rows(2000).iter().map(|row| Ok(tuple(row))), None);
         assert!(matches!(filled, Err(QueryEvaluationError::Cancelled)));
     }
 }

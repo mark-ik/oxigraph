@@ -1,5 +1,6 @@
 //! [SPARQL 1.1 Query Algebra](https://www.w3.org/TR/sparql11-query/#sparqlQuery) representation.
 
+use crate::known_values::is_repeatable;
 use crate::optimizer::does_contain_exists;
 use oxrdf::vocab::xsd;
 use rand::random;
@@ -81,6 +82,7 @@ impl Expression {
                 all.push(arg);
             }
         }
+        let mut all = order_operands(all);
         match all.len() {
             0 => false.into(),
             1 => {
@@ -91,7 +93,7 @@ impl Expression {
                     Self::And(vec![result])
                 }
             }
-            _ => Self::Or(order_operands(all)),
+            _ => Self::Or(all),
         }
     }
 
@@ -110,6 +112,7 @@ impl Expression {
                 all.push(arg);
             }
         }
+        let mut all = order_operands(all);
         match all.len() {
             0 => true.into(),
             1 => {
@@ -120,7 +123,7 @@ impl Expression {
                     Self::And(vec![result])
                 }
             }
-            _ => Self::And(order_operands(all)),
+            _ => Self::And(all),
         }
     }
 
@@ -1524,13 +1527,18 @@ impl From<&GraphPattern> for AlGraphPattern {
 /// The join algorithm used (c.f. [`GraphPattern::Join`]).
 #[derive(Eq, PartialEq, Debug, Clone, Hash)]
 pub enum JoinAlgorithm {
-    HashBuildLeftProbeRight { keys: Vec<Variable> },
+    HashBuildLeftProbeRight {
+        keys: Vec<Variable>,
+        /// The join might leave out the solutions for which these are not equal, a filter does it later anyway.
+        equal_values: Option<Box<EqualValues>>,
+    },
 }
 
 impl Default for JoinAlgorithm {
     fn default() -> Self {
         Self::HashBuildLeftProbeRight {
             keys: Vec::default(),
+            equal_values: None,
         }
     }
 }
@@ -1538,15 +1546,29 @@ impl Default for JoinAlgorithm {
 /// The left join algorithm used (c.f. [`GraphPattern::LeftJoin`]).
 #[derive(Eq, PartialEq, Debug, Clone, Hash)]
 pub enum LeftJoinAlgorithm {
-    HashBuildRightProbeLeft { keys: Vec<Variable> },
+    HashBuildRightProbeLeft {
+        keys: Vec<Variable>,
+        /// It is also one of the conditions of the join.
+        equal_values: Option<Box<EqualValues>>,
+    },
 }
 
 impl Default for LeftJoinAlgorithm {
     fn default() -> Self {
         Self::HashBuildRightProbeLeft {
             keys: Vec::default(),
+            equal_values: None,
         }
     }
+}
+
+/// An expression on the solutions of each side of a join
+#[derive(Eq, PartialEq, Debug, Clone, Hash)]
+pub struct EqualValues {
+    pub left: Expression,
+    pub right: Expression,
+    /// `sameTerm` and not `=`
+    pub is_same_term: bool,
 }
 
 /// The left join algorithm used (c.f. [`GraphPattern::Minus`]).
@@ -1640,9 +1662,14 @@ fn order_pair<T: Hash>(a: T, b: T) -> (T, T) {
     if hash(&a) <= hash(&b) { (a, b) } else { (b, a) }
 }
 
-/// They are evaluated in this order and `EXISTS` is a lot slower than the other expressions
+/// They are evaluated in this order and `EXISTS` is a lot slower than the other expressions.
+///
+/// The join planner copies filters to where they are useful, evaluating them once is enough.
 fn order_operands(mut operands: Vec<Expression>) -> Vec<Expression> {
-    operands.sort_unstable_by_key(|e| (does_contain_exists(e), hash(e)));
+    if operands.len() > 1 {
+        operands.sort_unstable_by_key(|e| (does_contain_exists(e), hash(e)));
+        operands.dedup_by(|a, b| a == b && is_repeatable(a));
+    }
     operands
 }
 

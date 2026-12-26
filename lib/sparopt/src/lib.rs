@@ -5,10 +5,12 @@
 #![doc(html_logo_url = "https://raw.githubusercontent.com/oxigraph/oxigraph/main/logo.svg")]
 
 pub use crate::estimate::{QuadsEstimate, Statistics, TermsEstimate};
+pub use crate::known_values::{KnownValue, split_known_values};
 pub use crate::optimizer::Optimizer;
 
 pub mod algebra;
 mod estimate;
 mod join_planner;
+mod known_values;
 mod optimizer;
 mod type_inference;
