@@ -1,0 +1,4 @@
+<http://example.com/r1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://example.com/a> <http://example.com/b> <http://example.com/c> )>> .
+<http://example.com/r2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://example.com/a> <http://example.com/b> <http://example.com/c> )>> <http://example.com/g> .
+<http://example.com/s> <http://example.com/p> <http://example.com/o> <http://example.com/g> .
+<http://example.com/r3> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://example.com/a> <http://example.com/b> <http://example.com/c> )>> <http://example.com/g> .

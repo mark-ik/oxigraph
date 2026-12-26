@@ -20,6 +20,7 @@
 		<#langtag_with_numbers_nt>
 		<#n3_subject_alone>
 		<#long_string_in_triple_term>
+		<#reified_triple_alone>
 		<#langtag_with_numbers_ttl>
 		<#xml_entities>
 		<#xml_nested_entities>
@@ -334,3 +335,9 @@
 	mf:name "Long strings in triple terms and reified triples" ;
 	mf:action <long_string_in_triple_term.ttl> ;
 	mf:result <long_string_in_triple_term.nt> .
+
+<#reified_triple_alone>
+	rdf:type rdft:TestTrigEval ;
+	mf:name "A reified triple without predicates at the end of a graph" ;
+	mf:action <reified_triple_alone.trig> ;
+	mf:result <reified_triple_alone.nq> .
