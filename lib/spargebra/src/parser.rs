@@ -2517,9 +2517,11 @@ parser! {
             None => a
         } }
         rule RelationalExpression_inner() -> (&'input str, Option<Expression>, Option<Vec<Expression>>) =
-            s: $("="  / "!=" / ">=" / ">" / "<=" / "<") _ e:NumericExpression() { (s, Some(e), None) } /
+            s: $("="  / "!=" / ">=" / ">" / LessThan() "="?) _ e:NumericExpression() { (s, Some(e), None) } /
             i("IN") _ l:ExpressionList() { ("IN", None, Some(l)) } /
             i("NOT") _ i("IN") _ l:ExpressionList() { ("NOT IN", None, Some(l)) }
+        // The longest token is taken: `?a<?b&&?c>?d` has an IRI in it and not two comparisons.
+        rule LessThan() = !("<" [^ '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\' | '\0'..=' ']* ">") "<"
 
         rule NumericExpression() -> Expression = AdditiveExpression()
 

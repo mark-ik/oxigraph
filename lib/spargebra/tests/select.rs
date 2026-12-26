@@ -32,3 +32,25 @@ fn select_star_keeps_the_order_of_the_query() {
         }
     }
 }
+
+#[test]
+fn what_reads_as_an_iri_is_no_comparison() {
+    let parse = |filter: &str| {
+        SparqlParser::new().parse_query(&format!("SELECT * WHERE {{ ?s ?p ?o FILTER({filter}) }}"))
+    };
+    for filter in ["?s<?p&&?p>?o", "?s<=?p&&?p>?o"] {
+        assert!(parse(filter).is_err(), "{filter}");
+    }
+    for filter in [
+        "?s<?p",
+        "?s<=?p",
+        "?s < ?p&&?p>?o",
+        "?s<?p && ?p>?o",
+        "?s<?p||?p>?o",
+        "?p>?o&&?s<?p",
+        "?s<\"a\"&&?p>?o",
+        "?s<(?p)&&?o<=?p",
+    ] {
+        assert!(parse(filter).is_ok(), "{filter}");
+    }
+}
