@@ -177,6 +177,10 @@ object around it, and read some documents in another way than W3C's algorithm. T
 them, and `tests/expansion.rs` has one of each. W3C's test suites have none of them.
 
 - What stands under a key that the context doesn't know is not read (step 13.3 of the algorithm).
+- An isolated root graph gives default-graph statements when a set wraps it, when
+  `@nest` supplies it, or when sibling values disappear during expansion. An array
+  containing the graph object retains its named graph (Expansion steps 14, 17.2 and 18,
+  and the `expand()` API's step 8.1).
 - Mere compares the reader with `mere-jsonld`, which follows the text of the algorithm, over random
   documents (`crates/graph/jsonld/tests/reader`).
 - The reader decides as it reads, so a few documents are still an error for it alone. In them a key

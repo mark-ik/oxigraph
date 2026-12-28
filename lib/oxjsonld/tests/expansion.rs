@@ -111,6 +111,67 @@ fn what_says_nothing_is_no_mistake() {
 }
 
 #[test]
+fn root_graph_inside_a_set_stays_in_the_default_graph() {
+    let graph = r#"{"@graph": {"@id": "http://e/s", "http://v/d": 1}}"#;
+    let array = format!("[{graph}]");
+    check_same(&[
+        (graph, r#"{"@id": "http://e/s", "http://v/d": 1}"#),
+        (&format!(r#"{{"@set": {graph}}}"#), graph),
+        (&format!(r#"{{"@set": {{"@set": {graph}}}}}"#), graph),
+        (&format!(r#"{{"@set": {array}}}"#), &array),
+        (&format!(r#"[{{"@set": {graph}}}]"#), &array),
+        (
+            r#"{"@set":{"@context":{"graph":"@graph"},"graph":{"@id":"http://e/s","http://v/d":1}},"unknown":null}"#,
+            graph,
+        ),
+    ]);
+    assert_ne!(read(graph), read(&array));
+}
+
+#[test]
+fn root_graph_placement_uses_the_expanded_object() {
+    let default = r#"{"@id": "http://e/s", "http://v/d": 1}"#;
+    check_same(&[
+        (
+            r#"{"@nest": {"@graph": {"@id": "http://e/s", "http://v/d": 1}}}"#,
+            default,
+        ),
+        (
+            r#"{"@graph": {"@id": "http://e/s", "http://v/d": 1}, "@nest": {"unknown": 1}}"#,
+            default,
+        ),
+        (
+            r#"{"@graph": {"@id": "http://e/s", "http://v/d": 1}, "@reverse": {"unknown": {"@id": 1}}}"#,
+            default,
+        ),
+        (
+            r#"{"@graph": {"@id": "http://e/s", "http://v/d": 1}, "http://v/p": {"@language": "de"}}"#,
+            default,
+        ),
+        (
+            r#"{"@context":{"nest":{"@id":"@nest","@context":{"g":"@graph"}}},"nest":{"g":{"@id":"http://e/s","http://v/d":1}}}"#,
+            default,
+        ),
+        (
+            r#"{"@nest": {"@graph": {"@id": "http://e/s", "http://v/d": 1}}, "@id": "http://e/g"}"#,
+            r#"{"@id": "http://e/g", "@graph": {"@id": "http://e/s", "http://v/d": 1}}"#,
+        ),
+        (
+            r#"{"@nest": {"@graph": {"@id": "http://e/s", "http://v/d": 1}, "@index": "named"}}"#,
+            r#"[{"@graph": {"@id": "http://e/s", "http://v/d": 1}}]"#,
+        ),
+        (
+            r#"{"@nest": {"@graph": {"@id": "http://e/s", "http://v/d": 1}}, "http://v/p": []}"#,
+            r#"[{"@graph": {"@id": "http://e/s", "http://v/d": 1}}]"#,
+        ),
+    ]);
+    check_errors(&[(
+        r#"{"@graph": {"http://v/d": 1}, "http://v/p": {"@language": 1}}"#,
+        "invalid language-tagged string",
+    )]);
+}
+
+#[test]
 fn graph_containers_take_everything() {
     let around = |value: &str| {
         format!(

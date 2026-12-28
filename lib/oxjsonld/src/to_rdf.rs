@@ -1074,6 +1074,27 @@ impl InternalJsonLdParser {
     }
 }
 
+/// The outer graph must span the whole object, including any nested graphs.
+fn is_only_graph(events: &[JsonLdEvent]) -> bool {
+    let [JsonLdEvent::StartGraph, body @ .., JsonLdEvent::EndGraph] = events else {
+        return false;
+    };
+    let mut depth = 1;
+    for event in body {
+        match event {
+            JsonLdEvent::StartGraph => depth += 1,
+            JsonLdEvent::EndGraph => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            _ => (),
+        }
+    }
+    depth == 1
+}
+
 enum JsonLdToRdfState {
     StartObject {
         /// Events before the @id event
@@ -1129,8 +1150,15 @@ impl JsonLdToRdfConverter {
                             self.replay.extend(buffer.into_iter().rev());
                         }
                     }
-                    JsonLdEvent::EndObject => {
-                        if nesting > 0 {
+                    JsonLdEvent::EndObject | JsonLdEvent::EndRootGraphObject => {
+                        if nesting == 0
+                            && matches!(event, JsonLdEvent::EndRootGraphObject)
+                            && is_only_graph(&buffer)
+                        {
+                            let graph_events = buffer.len() - 2;
+                            self.replay
+                                .extend(buffer.into_iter().rev().skip(1).take(graph_events));
+                        } else if nesting > 0 {
                             buffer.push(JsonLdEvent::EndObject);
                             self.state.push(JsonLdToRdfState::StartObject {
                                 buffer,
@@ -1197,7 +1225,8 @@ impl JsonLdToRdfConverter {
                     self.state.push(JsonLdToRdfState::Object(id));
                     self.state.push(JsonLdToRdfState::Included);
                 }
-                JsonLdEvent::StartObject
+                JsonLdEvent::EndRootGraphObject
+                | JsonLdEvent::StartObject
                 | JsonLdEvent::Value { .. }
                 | JsonLdEvent::Json(_)
                 | JsonLdEvent::EndProperty
@@ -1240,6 +1269,7 @@ impl JsonLdToRdfConverter {
                 JsonLdEvent::StartProperty { .. }
                 | JsonLdEvent::Id(_)
                 | JsonLdEvent::Type(_)
+                | JsonLdEvent::EndRootGraphObject
                 | JsonLdEvent::EndObject
                 | JsonLdEvent::StartGraph
                 | JsonLdEvent::EndGraph
@@ -1290,7 +1320,8 @@ impl JsonLdToRdfConverter {
                     // TODO: this is bad
                     self.state.push(JsonLdToRdfState::List(current_node));
                 }
-                JsonLdEvent::EndObject
+                JsonLdEvent::EndRootGraphObject
+                | JsonLdEvent::EndObject
                 | JsonLdEvent::StartProperty { .. }
                 | JsonLdEvent::EndProperty
                 | JsonLdEvent::Id(_)
@@ -1323,6 +1354,7 @@ impl JsonLdToRdfConverter {
                 | JsonLdEvent::EndProperty
                 | JsonLdEvent::Id(_)
                 | JsonLdEvent::Type(_)
+                | JsonLdEvent::EndRootGraphObject
                 | JsonLdEvent::EndObject
                 | JsonLdEvent::StartIncluded
                 | JsonLdEvent::EndIncluded => unreachable!(),
@@ -1346,6 +1378,7 @@ impl JsonLdToRdfConverter {
                 | JsonLdEvent::EndProperty
                 | JsonLdEvent::Id(_)
                 | JsonLdEvent::Type(_)
+                | JsonLdEvent::EndRootGraphObject
                 | JsonLdEvent::EndObject
                 | JsonLdEvent::StartList
                 | JsonLdEvent::EndList

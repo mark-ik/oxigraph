@@ -22,6 +22,7 @@ use std::sync::atomic::AtomicUsize;
 pub enum JsonLdEvent {
     StartObject,
     EndObject,
+    EndRootGraphObject,
     StartProperty {
         name: String,
         reverse: bool,
@@ -184,6 +185,7 @@ struct Object {
     /// 13.4.11.1) It is not the value of a property, so its `@list` is dropped
     is_free_floating: bool,
     nesting: usize,
+    may_unwrap_root_graph: bool,
     seen: Keywords,
 }
 
@@ -1349,8 +1351,8 @@ impl JsonLdExpansionConverter {
                 self.start_set(object, results);
                 return;
             }
-            Some("@graph") if object.seen == Keywords::NONE && self.state.is_empty() => {
-                // Graph only for @context
+            Some("@graph") if object.seen == Keywords::NONE && self.is_root_object() => {
+                // A set around the root object is transparent, unlike an array.
                 self.state.push(JsonLdExpansionState::RootGraph);
                 self.state.push(JsonLdExpansionState::Element(Element::new(
                     None,
@@ -1393,6 +1395,18 @@ impl JsonLdExpansionConverter {
         }
     }
 
+    fn is_root_object(&self) -> bool {
+        self.state.iter().all(|state| {
+            matches!(
+                state,
+                JsonLdExpansionState::ListOrSet {
+                    group: Group::None,
+                    ..
+                }
+            )
+        })
+    }
+
     fn start_object(
         &mut self,
         object: ObjectStart,
@@ -1400,6 +1414,7 @@ impl JsonLdExpansionConverter {
         results: &mut Vec<JsonLdEvent>,
     ) -> Object {
         let mut seen = object.seen;
+        let may_unwrap_root_graph = !self.streaming && self.is_root_object();
         let map_key = self.begin_item(is_graph, results);
         results.push(JsonLdEvent::StartObject);
         if let Some(id) = object.id {
@@ -1421,6 +1436,7 @@ impl JsonLdExpansionConverter {
             in_property: false,
             is_free_floating: object.active_property.is_none(),
             nesting: 0,
+            may_unwrap_root_graph,
             seen,
         }
     }
@@ -1497,6 +1513,8 @@ impl JsonLdExpansionConverter {
         let JsonEvent::ObjectKey(key) = event else {
             if object.nesting > 0 {
                 self.end_nest(object.seen);
+            } else if object.may_unwrap_root_graph && object.seen.is_only(Keyword::Graph) {
+                results.push(JsonLdEvent::EndRootGraphObject);
             } else {
                 results.push(JsonLdEvent::EndObject);
             }
@@ -2333,12 +2351,43 @@ impl JsonLdExpansionConverter {
                 !has_keyword_form(iri) && !Term::new(active_context, key).is_json
             }
             ("@reverse", Some(JsonEvent::StartObject)) => {
-                value.next() == Some(&JsonEvent::EndObject)
+                let mut depth = 0;
+                for event in value {
+                    match event {
+                        JsonEvent::ObjectKey(key) if depth == 0 => {
+                            if self
+                                .expand_iri(active_context, key.as_ref().into(), false, true)
+                                .is_some_and(|iri| has_keyword_form(&iri) || iri.contains(':'))
+                            {
+                                return false;
+                            }
+                        }
+                        JsonEvent::EndObject if depth == 0 => return true,
+                        JsonEvent::StartObject | JsonEvent::StartArray => depth += 1,
+                        JsonEvent::EndObject | JsonEvent::EndArray => depth -= 1,
+                        _ => (),
+                    }
+                }
+                false
             }
             ("@nest", Some(JsonEvent::StartObject | JsonEvent::StartArray)) => matches!(
                 value.next(),
                 Some(JsonEvent::EndObject | JsonEvent::EndArray)
             ),
+            (_, Some(JsonEvent::StartObject)) if !has_keyword_form(iri) => {
+                // Step 18 drops a language-only value. Keep it for normal expansion if
+                // the property's own context or container can change its meaning.
+                matches!(
+                    (value.next(), value.next(), value.next()),
+                    (Some(JsonEvent::ObjectKey(key)), Some(JsonEvent::String(_)), Some(JsonEvent::EndObject))
+                        if key == "@language"
+                ) && active_context.previous_context.is_none()
+                    && active_context.term_definitions.get(key).is_none_or(|term| {
+                        term.context.is_none()
+                            && term.container_mapping.is_empty()
+                            && term.type_mapping.as_deref() != Some("@json")
+                    })
+            }
             _ => false,
         }
     }
