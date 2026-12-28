@@ -172,6 +172,20 @@ fn root_graph_placement_uses_the_expanded_object() {
 }
 
 #[test]
+fn reverse_maps_use_the_context_before_the_type_scope() {
+    check_same(&[
+        (
+            r#"{"@context":{"b":"http://v/b","T":{"@id":"http://v/T","@context":{"b":null}}},"@type":"T","@reverse":{"b":{"@id":"http://e/o"}}}"#,
+            r#"{"@type":"http://v/T","@reverse":{"http://v/b":{"@id":"http://e/o"}}}"#,
+        ),
+        (
+            r#"{"@context":{"a":{"@reverse":"http://v/a"},"T":{"@id":"http://v/T","@context":null}},"@type":["http://v/U","T"],"@reverse":{"a":[{"@id":"http://e/o"}]}}"#,
+            r#"{"@type":["http://v/U","http://v/T"],"http://v/a":{"@id":"http://e/o"}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn graph_containers_take_everything() {
     let around = |value: &str| {
         format!(

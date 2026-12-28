@@ -2351,6 +2351,11 @@ impl JsonLdExpansionConverter {
                 !has_keyword_form(iri) && !Term::new(active_context, key).is_json
             }
             ("@reverse", Some(JsonEvent::StartObject)) => {
+                // A reverse map starts a new node and leaves the type-scoped context.
+                let active_context = active_context
+                    .previous_context
+                    .as_deref()
+                    .unwrap_or(active_context);
                 let mut depth = 0;
                 for event in value {
                     match event {
