@@ -184,6 +184,26 @@ fn root_graph_placement_uses_the_expanded_object() {
 }
 
 #[test]
+fn language_only_values_are_dropped_before_container_wrapping() {
+    for container in [r#""@graph""#, r#"["@graph","@set"]"#, r#""@list""#, r#""@set""#] {
+        let document = format!(
+            r#"{{"@context":{{"c":{{"@id":"http://v/c","@container":{container}}}}},"c":{{"@language":"en"}},"@graph":{{"@id":"http://e/s","http://v/p":1}}}}"#
+        );
+        check_same(&[(&document, r#"{"@id":"http://e/s","http://v/p":1}"#)]);
+    }
+    check_same(&[
+        (
+            r#"{"@context":{"c":{"@id":"http://v/c","@container":"@graph"}},"c":{"@language":"en"},"@graph":{"c":{}}}"#,
+            r#"{"http://v/c":{"@graph":[{}]}}"#,
+        ),
+        (
+            r#"{"@context":{"c":{"@id":"http://v/c","@container":"@language"}},"c":{"@language":"en"},"@graph":{"@id":"http://e/s","http://v/p":1}}"#,
+            r#"[{"http://v/c":{"@value":"en","@language":"@language"},"@graph":{"@id":"http://e/s","http://v/p":1}}]"#,
+        ),
+    ]);
+}
+
+#[test]
 fn reverse_maps_use_the_context_before_the_type_scope() {
     check_same(&[
         (

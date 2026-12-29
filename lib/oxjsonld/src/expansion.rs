@@ -2383,7 +2383,13 @@ impl JsonLdExpansionConverter {
                 active_context.previous_context.is_none()
                     && active_context.term_definitions.get(key).is_none_or(|term| {
                         term.context.is_none()
-                            && term.container_mapping.is_empty()
+                            && matches!(
+                                Container::new(term.container_mapping),
+                                Container::None
+                                    | Container::Graph
+                                    | Container::List
+                                    | Container::Set
+                            )
                             && term.type_mapping.as_deref() != Some("@json")
                     })
                     && self.is_language_only(active_context, value)
