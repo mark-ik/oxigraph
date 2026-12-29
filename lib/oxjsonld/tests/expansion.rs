@@ -149,6 +149,18 @@ fn root_graph_placement_uses_the_expanded_object() {
             default,
         ),
         (
+            r#"{"@graph": {"@id": "http://e/s", "http://v/d": 1}, "http://v/p": {"value": null, "@language": "de"}}"#,
+            default,
+        ),
+        (
+            r#"{"@graph": {"@id": "http://e/s", "http://v/d": 1}, "http://v/p": {"unknown": {"@graph": 1}, "@language": "de", "http://v/q": null}}"#,
+            default,
+        ),
+        (
+            r#"{"@graph": {"@id": "http://e/s", "http://v/d": 1}, "http://v/p": {"@language": "de", "http://v/q": 2}}"#,
+            r#"[{"@graph": {"@id": "http://e/s", "http://v/d": 1}, "http://v/p": {"http://v/q": 2}}]"#,
+        ),
+        (
             r#"{"@context":{"nest":{"@id":"@nest","@context":{"g":"@graph"}}},"nest":{"g":{"@id":"http://e/s","http://v/d":1}}}"#,
             default,
         ),

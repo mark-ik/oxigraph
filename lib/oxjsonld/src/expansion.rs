@@ -2380,21 +2380,52 @@ impl JsonLdExpansionConverter {
                 Some(JsonEvent::EndObject | JsonEvent::EndArray)
             ),
             (_, Some(JsonEvent::StartObject)) if !has_keyword_form(iri) => {
-                // Step 18 drops a language-only value. Keep it for normal expansion if
-                // the property's own context or container can change its meaning.
-                matches!(
-                    (value.next(), value.next(), value.next()),
-                    (Some(JsonEvent::ObjectKey(key)), Some(JsonEvent::String(_)), Some(JsonEvent::EndObject))
-                        if key == "@language"
-                ) && active_context.previous_context.is_none()
+                active_context.previous_context.is_none()
                     && active_context.term_definitions.get(key).is_none_or(|term| {
                         term.context.is_none()
                             && term.container_mapping.is_empty()
                             && term.type_mapping.as_deref() != Some("@json")
                     })
+                    && self.is_language_only(active_context, value)
             }
             _ => false,
         }
+    }
+
+    /// Step 18 drops a language-only object after unknown properties and null values are removed.
+    fn is_language_only<'a>(
+        &self,
+        active_context: &JsonLdContext,
+        events: impl Iterator<Item = &'a JsonEvent<'static>>,
+    ) -> bool {
+        let mut events = events.peekable();
+        let mut depth = 0;
+        let mut language = false;
+        while let Some(event) = events.next() {
+            match event {
+                JsonEvent::ObjectKey(key) if depth == 0 => {
+                    let Some(iri) = self.expand_property(active_context, key) else {
+                        continue;
+                    };
+                    if iri == "@language" && !language {
+                        if !matches!(events.next(), Some(JsonEvent::String(_))) {
+                            return false;
+                        }
+                        language = true;
+                    } else if !matches!(events.peek(), Some(JsonEvent::Null))
+                        || has_keyword_form(&iri)
+                        || Term::new(active_context, key).is_json
+                    {
+                        return false;
+                    }
+                }
+                JsonEvent::EndObject if depth == 0 => return language,
+                JsonEvent::StartObject | JsonEvent::StartArray => depth += 1,
+                JsonEvent::EndObject | JsonEvent::EndArray => depth -= 1,
+                _ => (),
+            }
+        }
+        false
     }
 
     /// [IRI Expansion](https://www.w3.org/TR/json-ld-api/#iri-expansion)
