@@ -1885,7 +1885,9 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                         for (aggregate, variable) in
                             aggregates.iter_mut().zip(&*aggregate_variables)
                         {
-                            if let Some(value) = aggregate.finish(group) {
+                            let value = aggregate.finish(group);
+                            dataset.limits.ensure_alive()?;
+                            if let Some(value) = value {
                                 result.set(*variable, dataset.internalize_expression_term(value)?);
                             }
                         }
@@ -1991,8 +1993,9 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             AggregateFunction::Sample => sample(evaluator),
             AggregateFunction::GroupConcat { separator } => {
                 let separator = Rc::<str>::from(separator.as_deref().unwrap_or(" "));
+                let limits = self.dataset.limits.clone();
                 accumulate(evaluator, distinct, move || {
-                    GroupConcatAccumulator::new(Rc::clone(&separator))
+                    GroupConcatAccumulator::new(Rc::clone(&separator), limits.clone())
                 })
             }
             AggregateFunction::Custom(function_name) => {
@@ -2483,13 +2486,19 @@ fn decode_bindings<'a, D: QueryableDataset<'a>>(
     variables: Arc<[Variable]>,
 ) -> QuerySolutionIter<'a> {
     let tuple_size = variables.len();
-    QuerySolutionIter::from_tuples(
+    QuerySolutionIter::from_cells(
         variables,
+        dataset.limits.clone(),
         Box::new(iter.map(move |values| {
             let mut result = vec![None; tuple_size];
             for (i, value) in values?.iter().enumerate() {
                 if let Some(term) = value {
-                    result[i] = Some(dataset.externalize_term(term)?)
+                    result[i] = Some(
+                        dataset
+                            .dataset
+                            .externalize_solution_term(term)
+                            .map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))?,
+                    )
                 }
             }
             Ok(result)
@@ -2685,47 +2694,89 @@ impl Accumulator for MaxAccumulator {
     }
 }
 
+// Use bounded allocations, including when one input or the separator is large.
+// The order and contents of the solutions are unchanged. Do not expose a prefix:
+// a later value may invalidate the entire group.
+const CONCAT_BLOCK: usize = 64 * 1024;
+
 struct GroupConcatAccumulator {
-    concat: Option<String>,
-    is_continue: bool,
+    blocks: Vec<String>,
+    valid: bool,
     separator: Rc<str>,
+    limits: Limits,
 }
 
 impl GroupConcatAccumulator {
-    fn new(separator: Rc<str>) -> Self {
+    fn new(separator: Rc<str>, limits: Limits) -> Self {
         Self {
-            concat: Some(String::new()),
-            is_continue: false,
+            blocks: Vec::new(),
+            valid: true,
             separator,
+            limits,
+        }
+    }
+
+    fn append(&mut self, mut text: &str) {
+        while !text.is_empty() {
+            if self.limits.ensure_alive().is_err() {
+                self.valid = false;
+                return;
+            }
+            let Some(block) = self.blocks.last_mut() else {
+                return;
+            };
+            let mut n = (CONCAT_BLOCK - block.len()).min(text.len());
+            while !text.is_char_boundary(n) {
+                n -= 1;
+            }
+            if n == 0 {
+                self.blocks.push(String::new());
+                continue;
+            }
+            block.push_str(&text[..n]);
+            text = &text[n..];
         }
     }
 }
 
 impl Accumulator for GroupConcatAccumulator {
     fn accumulate(&mut self, element: ExpressionTerm) {
-        let Some(concat) = self.concat.as_mut() else {
+        if !self.valid {
             return;
-        };
-        let Some((value, _)) = to_string_and_language(element) else {
-            self.concat = None;
-            return;
-        };
-        if self.is_continue {
-            concat.push_str(&self.separator);
-        } else {
-            self.is_continue = true;
         }
-        concat.push_str(&value);
+        let Some((value, _)) = to_string_and_language(element) else {
+            self.valid = false;
+            return;
+        };
+        if self.blocks.is_empty() {
+            self.blocks.push(String::new());
+        } else {
+            self.append(&Rc::clone(&self.separator));
+        }
+        self.append(&value);
     }
 
     fn finish(&mut self) -> Option<ExpressionTerm> {
-        self.concat
-            .take()
-            .map(|result| build_plain_literal(result, None))
+        if !self.valid {
+            return None;
+        }
+        let result = if self.blocks.len() <= 1 {
+            self.blocks.pop().unwrap_or_default()
+        } else {
+            let mut result = String::with_capacity(self.blocks.iter().map(String::len).sum());
+            for block in &self.blocks {
+                self.limits.ensure_alive().ok()?;
+                result.push_str(block);
+            }
+            result
+        };
+        Some(build_plain_literal(result, None))
     }
 
     fn text_size(&self) -> usize {
-        self.concat.as_ref().map_or(0, String::capacity)
+        self.blocks.len().saturating_sub(1) * CONCAT_BLOCK
+            + self.blocks.last().map_or(0, String::capacity)
+            + self.blocks.capacity() * size_of::<String>()
     }
 }
 

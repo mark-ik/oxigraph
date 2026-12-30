@@ -35,7 +35,9 @@ use crate::expression::{
     CustomFunctionRegistry, ExpressionEvaluatorContext, build_expression_evaluator,
 };
 use crate::limits::Limits;
-pub use crate::model::{QueryResults, QuerySolution, QuerySolutionIter, QueryTripleIter};
+pub use crate::model::{
+    QueryResults, QuerySolution, QuerySolutionIter, QueryTripleIter, SolutionCell,
+};
 use crate::service::ServiceHandlerRegistry;
 pub use crate::service::{DefaultServiceHandler, ServiceHandler};
 pub use crate::update::{DeleteInsertIter, DeleteInsertQuad};
@@ -610,11 +612,14 @@ impl QueryEvaluator {
 
     fn simple_evaluator<'a, D: QueryableDataset<'a>>(
         &self,
-        dataset: D,
+        mut dataset: D,
         dataset_spec: QueryDatasetSpecification,
         base_iri: &Option<Iri<String>>,
         explain: bool,
     ) -> Result<SimpleEvaluator<'a, D>, QueryEvaluationError> {
+        if let Some(token) = &self.cancellation_token {
+            dataset.set_cancellation_token(token.clone());
+        }
         SimpleEvaluator::new(
             dataset,
             base_iri.clone().map(Arc::new),

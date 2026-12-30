@@ -154,6 +154,11 @@ the original context, as required by the JSON-LD 1.1 expansion algorithm.
 
 ## Changes of our own
 
+- Large GROUP_CONCAT cells (Mere standards-scale D24 and D28): grow bounded
+  UTF-8 blocks and poll cancellation during assembly. A dataset can share
+  plain text at SELECT delivery. The ordinary row cursor copies in bounded
+  steps. The optional cell cursor sees only confirmed solutions.
+
 They are here because upstream has not fixed them on the 0.5 line, or at all.
 Nothing of it was sent upstream.
 

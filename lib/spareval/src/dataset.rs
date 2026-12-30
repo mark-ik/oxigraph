@@ -22,6 +22,9 @@ use std::mem::discriminant;
 
 /// A [RDF dataset](https://www.w3.org/TR/sparql11-query/#rdfDataset) that can be queried using SPARQL
 pub trait QueryableDataset<'a>: Sized + 'a {
+    /// Pass the query token to dictionaries doing bounded work on large terms.
+    fn set_cancellation_token(&mut self, _token: crate::CancellationToken) {}
+
     /// Internal representation of an RDF term
     ///
     /// Can be just an integer that indexes into a dictionary...
@@ -168,6 +171,15 @@ pub trait QueryableDataset<'a>: Sized + 'a {
     {
         let _: (_, _, _, _, _) = (subject, predicate, object, graph_name, place);
         None::<Empty<_>>
+    }
+
+    /// Return a final SELECT cell. A dictionary may share a long plain literal
+    /// instead of copying it before the caller has requested its bytes.
+    fn externalize_solution_term(
+        &self,
+        term: Self::InternalTerm,
+    ) -> Result<crate::SolutionCell, Self::Error> {
+        self.externalize_term(term).map(crate::SolutionCell::Term)
     }
 
     /// Builds an [`ExpressionTerm`] from an internal term
