@@ -1,0 +1,9 @@
+@prefix ex: <http://example.com/> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+
+_:alone ex:p "alone" .
+ex:s1 ex:says { _:inside ex:p "in a formula" } .
+ex:s1 ex:says {} .
+ex:s1 ex:says ex:o .
+ex:s2 ex:says { _:list rdf:first ex:item . _:list rdf:rest rdf:nil . ex:s ex:p {} } .
+{} ex:p ex:o .
