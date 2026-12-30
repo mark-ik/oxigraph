@@ -18,6 +18,7 @@
     :describe_where
     :describe_cbd
     :ask_with_from
+    :decimal_truncation
     :single_not_exists
     :property_list_path
     :values_in_filter_exists
@@ -590,3 +591,8 @@
     mf:name "Duration multiplication, division, and subtype ratios" ;
     mf:action [ qt:query <duration_scaling.rq> ] ;
     mf:result <duration_scaling.srx> .
+
+:decimal_truncation rdf:type mf:QueryEvaluationTest ;
+    mf:name "xsd:decimal '*' truncates results with more than 18 fractional digits" ;
+    mf:action [ qt:query <decimal_truncation.rq> ] ;
+    mf:result  <true.srx> .
