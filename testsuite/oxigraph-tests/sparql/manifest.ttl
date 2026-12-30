@@ -18,6 +18,7 @@
     :describe_where
     :describe_cbd
     :ask_with_from
+    :group_concat_requires_string
     :ask_group_having
     :ask_offset
     :ask_limit_zero
@@ -644,3 +645,8 @@
     mf:name "ASK tests whether any group survives HAVING" ;
     mf:action [ qt:query <ask_group_having.rq> ] ;
     mf:result <false.srx> .
+
+:group_concat_requires_string rdf:type mf:QueryEvaluationTest ;
+    mf:name "GROUP_CONCAT requires explicit conversion of non-string values" ;
+    mf:action [ qt:query <group_concat_requires_string.rq> ] ;
+    mf:result <true.srx> .

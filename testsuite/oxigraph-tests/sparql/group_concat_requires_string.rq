@@ -1,0 +1,7 @@
+ASK {
+    {
+        SELECT (GROUP_CONCAT(?x) AS ?raw) (GROUP_CONCAT(STR(?x)) AS ?converted)
+        WHERE { VALUES ?x { "first" 3 } }
+    }
+    FILTER(!BOUND(?raw) && ?converted IN ("first 3", "3 first"))
+}
