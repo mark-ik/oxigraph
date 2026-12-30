@@ -18,6 +18,9 @@
     :describe_where
     :describe_cbd
     :ask_with_from
+    :ask_group_having
+    :ask_offset
+    :ask_limit_zero
     :path_alternative_duplicates
     :path_negated_property_set_duplicates
     :count_distinct_star_blank_node
@@ -626,3 +629,18 @@
     mf:name "A negated property set returns a single solution for two nodes linked by several matching predicates" ;
     mf:action [ qt:query <path_negated_property_set_duplicates.rq> ; qt:data <path_negated_property_set_duplicates.ttl> ] ;
     mf:result <path_negated_property_set_duplicates.srj> .
+
+:ask_limit_zero rdf:type mf:QueryEvaluationTest ;
+    mf:name "LIMIT 0 suppresses the empty solution of ASK" ;
+    mf:action [ qt:query <ask_limit_zero.rq> ] ;
+    mf:result <false.srx> .
+
+:ask_offset rdf:type mf:QueryEvaluationTest ;
+    mf:name "ASK applies ORDER BY and the slice after matching" ;
+    mf:action [ qt:query <ask_offset.rq> ] ;
+    mf:result <false.srx> .
+
+:ask_group_having rdf:type mf:QueryEvaluationTest ;
+    mf:name "ASK tests whether any group survives HAVING" ;
+    mf:action [ qt:query <ask_group_having.rq> ] ;
+    mf:result <false.srx> .

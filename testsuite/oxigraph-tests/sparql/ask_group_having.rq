@@ -1,0 +1,1 @@
+ASK { VALUES ?v { 1 1 2 } } GROUP BY ?v HAVING (COUNT(*) > 2)

@@ -1,0 +1,1 @@
+ASK { VALUES ?v { 1 2 } } ORDER BY ?v LIMIT 1 OFFSET 2
