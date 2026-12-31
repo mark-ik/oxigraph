@@ -38,6 +38,8 @@ part of it.
 | 3351006f | 0.5 line 832346c2 and 035b0ae3, adapted for 0.6 | Share self-checking cancellation across clones, stop ASK on cancellation and propagate errors through OFFSET. Keep 64-bit slice counters on Wasm. Upstream already covers the EXISTS controls. Retire with equivalent behavior. |
 | 6588f39a | Local flat sequence limit | Count flat patterns, bindings, alternatives and filters at their own scope. Default to 4,096, separately from nesting and algebra depth. Retire with equivalent configurable controls for queries and updates. |
 | 7a86f4ee | Local lexical access for templates | Expose just the variable and keyword tokens with byte ranges. Check SERVICE before prefix resolution and avoid replacing quoted or commented path text. Retire with equivalent lexer access. |
+| 60469f4c | Local lexer configuration | The recursive Logos backend can overflow the stack on one Unicode token. Use its iterative backend until the default handles long tokens safely on native and Wasm. |
+| 79f0011a | 0.5 line 58002557, adapted for 0.6 | Share confirmed result text, check during GROUP_CONCAT and final copies, and leave room for the OxString header. Retire when the upstream iterator offers bounded cancellation through the last result and shared text. |
 
 ## Moving the fork
 
