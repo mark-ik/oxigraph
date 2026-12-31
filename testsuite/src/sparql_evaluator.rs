@@ -394,6 +394,8 @@ fn to_graph(result: QueryResults<'_>, with_order: bool) -> Result<Graph> {
     })
 }
 
+mod comparison;
+
 fn are_query_results_isomorphic(
     expected: &StaticQueryResults,
     actual: &StaticQueryResults,
@@ -413,37 +415,12 @@ fn are_query_results_isomorphic(
             },
         ) => {
             expected_variables == actual_variables
-                && (lax_cardinality || expected_solutions.len() == actual_solutions.len())
-                && if *ordered {
-                    expected_solutions.iter().zip(actual_solutions).all(
-                        |(expected_solution, actual_solution)| {
-                            compare_solutions(expected_solution, actual_solution)
-                        },
-                    )
-                } else if lax_cardinality {
-                    expected_solutions.iter().all(|expected_solution| {
-                        actual_solutions.iter().any(|actual_solution| {
-                            compare_solutions(expected_solution, actual_solution)
-                        })
-                    }) && actual_solutions.iter().all(|expected_solution| {
-                        expected_solutions.iter().any(|actual_solution| {
-                            compare_solutions(expected_solution, actual_solution)
-                        })
-                    })
-                } else {
-                    let mut unmatched = actual_solutions.iter().collect::<Vec<_>>();
-                    expected_solutions.iter().all(|expected_solution| {
-                        let Some(index) = unmatched.iter().position(|actual_solution| {
-                            // Checking both directions makes blank node renaming bijective.
-                            compare_solutions(expected_solution, actual_solution)
-                                && compare_solutions(actual_solution, expected_solution)
-                        }) else {
-                            return false;
-                        };
-                        unmatched.swap_remove(index);
-                        true
-                    })
-                }
+                && comparison::equivalent(
+                    expected_solutions,
+                    actual_solutions,
+                    *ordered,
+                    lax_cardinality,
+                )
         }
         (StaticQueryResults::Boolean(expected), StaticQueryResults::Boolean(actual)) => {
             expected == actual
@@ -452,45 +429,6 @@ fn are_query_results_isomorphic(
             expected == actual
         }
         _ => false,
-    }
-}
-
-fn compare_solutions(expected: &[(Variable, Term)], actual: &[(Variable, Term)]) -> bool {
-    let mut bnode_map = HashMap::new();
-    expected.len() == actual.len()
-        && expected.iter().zip(actual).all(
-            move |((expected_variable, expected_value), (actual_variable, actual_value))| {
-                expected_variable == actual_variable
-                    && compare_terms(expected_value, actual_value, &mut bnode_map)
-            },
-        )
-}
-
-fn compare_terms<'a>(
-    expected: &'a Term,
-    actual: &'a Term,
-    bnode_map: &mut HashMap<&'a BlankNode, &'a BlankNode>,
-) -> bool {
-    match (expected, actual) {
-        (Term::BlankNode(expected), Term::BlankNode(actual)) => {
-            expected == *bnode_map.entry(actual).or_insert(expected)
-        }
-        #[cfg(feature = "rdf-12")]
-        (Term::Triple(expected), Term::Triple(actual)) => {
-            let subjects_match = if let (
-                NamedOrBlankNode::BlankNode(expected),
-                NamedOrBlankNode::BlankNode(actual),
-            ) = (&expected.subject, &actual.subject)
-            {
-                expected == *bnode_map.entry(actual).or_insert(expected)
-            } else {
-                expected.subject == actual.subject
-            };
-            subjects_match
-                && expected.predicate == actual.predicate
-                && compare_terms(&expected.object, &actual.object, bnode_map)
-        }
-        (expected, actual) => expected == actual,
     }
 }
 
@@ -874,3 +812,6 @@ impl Statistics for DatasetStatistics<'_> {
         )
     }
 }
+
+#[cfg(test)]
+mod comparison_tests;
