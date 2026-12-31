@@ -19,7 +19,8 @@ sep-0006 = []
 
 [dependencies]
 chumsky = { workspace = true, features = ["pratt", "stacker"] }
-logos.workspace = true
+# A multi-byte token can recurse once per byte with tail-call codegen.
+logos = { workspace = true, features = ["state_machine_codegen"] }
 oxiri.workspace = true
 oxrdf.workspace = true
 oxstr.workspace = true

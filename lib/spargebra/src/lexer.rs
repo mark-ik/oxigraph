@@ -158,3 +158,22 @@ pub fn variable_and_keyword_tokens(
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_multibyte_tokens_do_not_require_tail_call_optimization() {
+        let text = "\u{1f3b8}".repeat(1 << 16);
+        let query = format!("SELECT ?s WHERE {{ ?s <urn:{text}> '{text}' }} # {text}\nLIMIT 1");
+        let tokens = lex_sparql(&query);
+        assert_eq!(tokens.len(), 10);
+        assert!(matches!(tokens[5].inner, Token::IriRef(_)));
+        assert!(matches!(tokens[6].inner, Token::StringLiteral1(_)));
+        let names: Vec<_> = variable_and_keyword_tokens(&query)
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(names, ["SELECT", "?s", "WHERE", "?s", "LIMIT"]);
+    }
+}
