@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<sparql xmlns="http://www.w3.org/2005/sparql-results#">
+  <head><variable name="b"/><variable name="same"/><variable name="other"/></head>
+  <results>
+    <result>
+      <binding name="b"><bnode>a</bnode></binding>
+      <binding name="same"><bnode>a</bnode></binding>
+      <binding name="other"><bnode>b</bnode></binding>
+    </result>
+    <result>
+      <binding name="b"><bnode>c</bnode></binding>
+      <binding name="same"><bnode>c</bnode></binding>
+      <binding name="other"><bnode>d</bnode></binding>
+    </result>
+  </results>
+</sparql>

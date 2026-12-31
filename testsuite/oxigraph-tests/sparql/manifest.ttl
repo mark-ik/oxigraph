@@ -24,6 +24,9 @@
     :ask_limit_zero
     :path_alternative_duplicates
     :path_negated_property_set_duplicates
+    :bnode_scope
+    :bnode_update
+    :bnode_repeated
     :count_distinct_star_blank_node
     :count_distinct_star_property_path
     :numeric_nan_comparison
@@ -650,3 +653,18 @@
     mf:name "GROUP_CONCAT requires explicit conversion of non-string values" ;
     mf:action [ qt:query <group_concat_requires_string.rq> ] ;
     mf:result <true.srx> .
+
+:bnode_scope rdf:type mf:QueryEvaluationTest ;
+    mf:name "Labelled BNODE does not add bindings to COUNT(DISTINCT *)" ;
+    mf:action [ qt:query <bnode_scope.rq> ] ;
+    mf:result <count_distinct_star_blank_node.srx> .
+
+:bnode_repeated rdf:type mf:QueryEvaluationTest ;
+    mf:name "Equal labels agree only within one solution, even for duplicate rows" ;
+    mf:action [ qt:query <bnode_repeated.rq> ] ;
+    mf:result <bnode_repeated.srx> .
+
+:bnode_update rdf:type mf:UpdateEvaluationTest ;
+    mf:name "INSERT binds fresh labels per solution" ;
+    mf:action [ ut:request <bnode_update.ru> ] ;
+    mf:result [ ut:data <bnode_update.ttl> ] .

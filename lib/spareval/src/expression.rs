@@ -18,6 +18,7 @@ use sha2::{Sha256, Sha384, Sha512};
 use spargebra::vocab::sparql;
 use sparopt::algebra::{Expression, QueryExpression};
 use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::range::RangeInclusive;
@@ -31,9 +32,39 @@ pub type CustomFunctionRegistry =
 
 const REGEX_SIZE_LIMIT: usize = 1_000_000;
 
+/// Labelled BNODE uses an arbitrary string, not a lexical blank node identifier.
+/// One pointer per solution, with the common single label needing no hash table.
+#[derive(Clone, Default)]
+pub(crate) struct BlankNodeScope(OnceCell<Box<Labels>>);
+
+#[derive(Clone)]
+struct Labels {
+    first: OxString,
+    node: BlankNode,
+    others: RefCell<HashMap<OxString, BlankNode>>,
+}
+
+impl BlankNodeScope {
+    fn resolve(&self, label: OxString) -> BlankNode {
+        let labels = self.0.get_or_init(|| {
+            Box::new(Labels {
+                first: label.clone(),
+                node: BlankNode::default(),
+                others: RefCell::default(),
+            })
+        });
+        if labels.first == label {
+            labels.node.clone()
+        } else {
+            labels.others.borrow_mut().entry(label).or_default().clone()
+        }
+    }
+}
+
 pub trait ExpressionEvaluatorContext<'a> {
     type Term: Clone + Eq + 'a;
     type Tuple: 'a;
+    fn blank_nodes(tuple: &Self::Tuple) -> &BlankNodeScope;
     type Error;
 
     fn build_variable_lookup(
@@ -951,9 +982,9 @@ where
                             let ExpressionTerm::StringLiteral(id) = try_or_ok!(id(tuple)?) else {
                                 return Ok(None);
                             };
-                            Ok(Some(ExpressionTerm::BlankNode(try_or_ok!(
-                                BlankNode::new(id).ok()
-                            ))))
+                            Ok(Some(ExpressionTerm::BlankNode(
+                                C::blank_nodes(tuple).resolve(id),
+                            )))
                         })
                     }
                     None => Rc::new(|_| Ok(Some(ExpressionTerm::BlankNode(BlankNode::default())))),

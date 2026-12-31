@@ -5,8 +5,8 @@ use crate::dataset::{
 };
 use crate::error::QueryEvaluationError;
 use crate::expression::{
-    CustomFunctionRegistry, ExpressionEvaluator, ExpressionEvaluatorContext, NumericBinaryOperands,
-    build_expression_evaluator, try_build_internal_expression_evaluator,
+    BlankNodeScope, CustomFunctionRegistry, ExpressionEvaluator, ExpressionEvaluatorContext,
+    NumericBinaryOperands, build_expression_evaluator, try_build_internal_expression_evaluator,
 };
 use crate::model::{QuerySolutionIter, QueryTripleIter};
 use crate::service::ServiceHandlerRegistry;
@@ -308,6 +308,8 @@ struct EncodedDatasetSpec<T> {
 
 #[derive(Clone)]
 pub struct InternalTuple<T> {
+    // Solution metadata is never projected, compared or hashed as a binding.
+    blank_nodes: BlankNodeScope,
     inner: Vec<Option<T>>,
     graph_name: Option<T>,
 }
@@ -315,6 +317,7 @@ pub struct InternalTuple<T> {
 impl<T> InternalTuple<T> {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
+            blank_nodes: BlankNodeScope::default(),
             inner: Vec::with_capacity(capacity),
             graph_name: None,
         }
@@ -362,6 +365,7 @@ impl<T: Clone + Eq> InternalTuple<T> {
             }
         }
         Some(Self {
+            blank_nodes: BlankNodeScope::default(),
             inner: result,
             graph_name: self.graph_name.clone(),
         })
@@ -2059,6 +2063,10 @@ impl<'a, D: QueryableDataset<'a>> ExpressionEvaluatorContext<'a>
     for ExpressionContext<'_, SimpleEvaluator<'a, D>>
 {
     type Tuple = InternalTuple<D::InternalTerm>;
+
+    fn blank_nodes(tuple: &Self::Tuple) -> &BlankNodeScope {
+        &tuple.blank_nodes
+    }
     type Term = D::InternalTerm;
     type Error = QueryEvaluationError;
 

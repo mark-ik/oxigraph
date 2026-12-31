@@ -20,7 +20,7 @@ pub use crate::error::QueryEvaluationError;
 pub use crate::eval::CancellationToken;
 use crate::eval::{EvalNodeWithStats, SimpleEvaluator, Timer};
 use crate::expression::{
-    CustomFunctionRegistry, ExpressionEvaluatorContext, build_expression_evaluator,
+    BlankNodeScope, CustomFunctionRegistry, ExpressionEvaluatorContext, build_expression_evaluator,
 };
 pub use crate::model::{QueryResults, QuerySolution, QuerySolutionIter, QueryTripleIter};
 use crate::service::ServiceHandlerRegistry;
@@ -351,33 +351,37 @@ impl QueryEvaluator {
 
         impl<'a> ExpressionEvaluatorContext<'a> for Context<'a> {
             type Term = Term;
-            type Tuple = HashMap<&'a Variable, Term>;
+            type Tuple = (HashMap<&'a Variable, Term>, BlankNodeScope);
+
+            fn blank_nodes(tuple: &Self::Tuple) -> &BlankNodeScope {
+                &tuple.1
+            }
             type Error = QueryEvaluationError;
 
             fn build_variable_lookup(
                 &mut self,
                 variable: &Variable,
-            ) -> impl Fn(&HashMap<&'a Variable, Term>) -> Option<Term> + 'a {
+            ) -> impl Fn(&Self::Tuple) -> Option<Term> + 'a {
                 let variable = variable.clone();
-                move |tuple| tuple.get(&variable).cloned()
+                move |tuple| tuple.0.get(&variable).cloned()
             }
 
             fn build_is_variable_bound(
                 &mut self,
                 variable: &Variable,
-            ) -> impl Fn(&HashMap<&'a Variable, Term>) -> bool + 'a {
+            ) -> impl Fn(&Self::Tuple) -> bool + 'a {
                 let variable = variable.clone();
-                move |tuple| tuple.contains_key(&variable)
+                move |tuple| tuple.0.contains_key(&variable)
             }
 
             fn build_exists(
                 &mut self,
                 _: &QueryExpression,
             ) -> Result<
-                impl Fn(&HashMap<&'a Variable, Term>) -> Result<bool, QueryEvaluationError> + 'a,
+                impl Fn(&Self::Tuple) -> Result<bool, QueryEvaluationError> + 'a,
                 QueryEvaluationError,
             > {
-                Err::<fn(&HashMap<&'a Variable, Term>) -> Result<bool, QueryEvaluationError>, _>(
+                Err::<fn(&Self::Tuple) -> Result<bool, QueryEvaluationError>, _>(
                     QueryEvaluationError::Unexpected(
                         "EXISTS is not supported by the SPARQL expression evaluator".into(),
                     ),
@@ -436,7 +440,10 @@ impl QueryEvaluator {
                 custom_functions: &self.custom_functions,
             },
         )
-        .ok()?(&substitutions.into_iter().collect::<HashMap<_, _>>())
+        .ok()?(&(
+            substitutions.into_iter().collect(),
+            BlankNodeScope::default(),
+        ))
         .ok()
         .flatten()
     }
@@ -1029,6 +1036,19 @@ mod tests {
     use spargebra::SparqlParser;
     use spargebra::vocab::sparql;
     use sparopt::algebra::{Expression, QueryExpression};
+
+    #[test]
+    fn labels_are_local_to_one_expression_evaluation() {
+        let evaluator = QueryEvaluator::new();
+        let bnode = Expression::FunctionCall(sparql::BNODE, vec![Literal::from("a b").into()]);
+        let same = Expression::equal(bnode.clone(), bnode.clone());
+        assert_eq!(
+            evaluator.evaluate_expression(&same, []),
+            Some(Literal::from(true).into())
+        );
+        let first = evaluator.evaluate_expression(&bnode, []).unwrap();
+        assert_ne!(Some(first), evaluator.evaluate_expression(&bnode, []));
+    }
 
     struct FailingDataset {
         fail_reads: bool,

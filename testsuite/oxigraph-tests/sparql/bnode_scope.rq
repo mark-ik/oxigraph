@@ -1,0 +1,2 @@
+SELECT (COUNT(DISTINCT *) AS ?d) (COUNT(DISTINCT BNODE("a b")) AS ?n)
+WHERE { VALUES ?v { 1 1 } }

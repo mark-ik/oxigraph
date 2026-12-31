@@ -1,0 +1,7 @@
+SELECT ?b ?same ?other WHERE {
+  VALUES ?v { 1 1 }
+  BIND(BNODE("") AS ?b)
+  BIND(BNODE("") AS ?same)
+  BIND(BNODE("x") AS ?other)
+  FILTER(sameTerm(?same, BNODE("")))
+}

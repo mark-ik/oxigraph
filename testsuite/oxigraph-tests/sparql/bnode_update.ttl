@@ -1,0 +1,2 @@
+_:a <urn:same> _:a .
+_:b <urn:same> _:b .
