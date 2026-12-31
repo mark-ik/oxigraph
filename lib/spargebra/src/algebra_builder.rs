@@ -487,7 +487,11 @@ impl<'a> AlgebraBuilder<'a> {
                     projection_variables.push(v.clone());
                 }
             });
-            projection_variables.sort();
+            // SELECT * keeps the query's column order. The implicit
+            // projections in other forms still use canonical name order.
+            if !is_select_explicit {
+                projection_variables.sort();
+            }
         }
 
         let mut m = p;

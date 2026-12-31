@@ -947,14 +947,18 @@ impl QueryExpression {
             }
             Self::Extend { .. } => {
                 let mut pattern = self;
+                let mut bindings = Vec::new();
                 while let Self::Extend {
                     inner, variable, ..
                 } = pattern
                 {
-                    callback(variable);
+                    bindings.push(variable);
                     pattern = inner;
                 }
                 pattern.lookup_in_scope_variables(callback);
+                for variable in bindings.into_iter().rev() {
+                    callback(variable);
+                }
             }
             Self::Minus { left, .. } => left.lookup_in_scope_variables(callback),
             Self::Group {
