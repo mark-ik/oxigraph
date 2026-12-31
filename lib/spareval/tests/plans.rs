@@ -257,3 +257,23 @@ fn volatile_bind_runs_before_the_join_duplicates_rows() {
         }
     }
 }
+
+#[test]
+fn names_outside_a_subquery_do_not_bind_hidden_variables() {
+    let dataset = Dataset::new();
+    for (projection, count) in [("?x", 2), ("?n ?x", 0)] {
+        let pattern = format!(
+            "VALUES ?n {{ 7 }} LATERAL {{ SELECT {projection} {{ VALUES ?x {{ 1 2 }} FILTER(!BOUND(?n)) }} }}"
+        );
+        let run = |evaluator: QueryEvaluator| {
+            solutions(
+                &evaluator,
+                &pattern,
+                WithEstimates::new(&dataset, Estimates::Exact),
+            )
+        };
+        let expected = run(QueryEvaluator::new().without_optimizations());
+        assert_eq!(expected.len(), count, "{pattern}");
+        assert_eq!(run(QueryEvaluator::new()), expected, "{pattern}");
+    }
+}

@@ -154,7 +154,12 @@ impl Optimizer {
                 QueryExpression::order_by(Self::normalize_pattern(*inner, input_types), expression)
             }
             QueryExpression::Project { inner, variables } => {
-                QueryExpression::project(Self::normalize_pattern(*inner, input_types), variables)
+                // Only projected bindings enter the subquery. In particular,
+                // do not fold BOUND using a hidden name from an outer LATERAL.
+                QueryExpression::project(
+                    Self::normalize_pattern(*inner, &input_types.restricted_to(&variables)),
+                    variables,
+                )
             }
             QueryExpression::Distinct { inner } => {
                 QueryExpression::distinct(Self::normalize_pattern(*inner, input_types))
@@ -971,7 +976,10 @@ impl GraphRewriter<'_> {
                 current_graph,
             ),
             QueryExpression::Project { inner, variables } => wrap_in_possible_graph(
-                QueryExpression::project(self.push_graph(*inner, None, input_types), variables),
+                QueryExpression::project(
+                    self.push_graph(*inner, None, &input_types.restricted_to(&variables)),
+                    variables,
+                ),
                 current_graph,
             ),
             QueryExpression::Distinct { inner } => {
