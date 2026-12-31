@@ -2272,13 +2272,20 @@ fn can_lift_expression(
             args.iter().all(can_lift)
         }
         Expression::If(a, b, c) => can_lift(a) && can_lift(b) && can_lift(c),
-        Expression::FunctionCall(name, args) => {
-            // Unknown functions (including extension functions) have type ANY.
-            ![sparql::RAND, sparql::UUID, sparql::STRUUID, sparql::BNODE].contains(name)
-                && infer_expression_type(expression, inner_types) != VariableType::ANY
-                && args.iter().all(can_lift)
+        Expression::FunctionCall(_, args) => {
+            repeatable_function(expression, inner_types) && args.iter().all(can_lift)
         }
     }
+}
+
+// Lifting an expression across a join and evaluating it inside a lookup loop
+// can both multiply its calls. Unknown functions may be volatile too.
+fn repeatable_function(expression: &Expression, types: &VariableTypes) -> bool {
+    let Expression::FunctionCall(name, _) = expression else {
+        unreachable!()
+    };
+    ![sparql::RAND, sparql::UUID, sparql::STRUUID, sparql::BNODE].contains(name)
+        && infer_expression_type(expression, types) != VariableType::ANY
 }
 
 #[derive(Clone, Copy)]
@@ -2809,12 +2816,15 @@ fn is_expression_fit_for_for_loop_join(
         Expression::Variable(v) | Expression::Bound(v) => {
             !input_types.get(v).undef || entry.types.get(v) == VariableType::UNDEF
         }
-        Expression::Or(inner)
-        | Expression::And(inner)
-        | Expression::Coalesce(inner)
-        | Expression::FunctionCall(_, inner) => inner
+        Expression::Or(inner) | Expression::And(inner) | Expression::Coalesce(inner) => inner
             .iter()
             .all(|e| is_expression_fit_for_for_loop_join(e, input_types, entry)),
+        Expression::FunctionCall(_, inner) => {
+            repeatable_function(expression, input_types)
+                && inner
+                    .iter()
+                    .all(|e| is_expression_fit_for_for_loop_join(e, input_types, entry))
+        }
         Expression::If(a, b, c) => {
             is_expression_fit_for_for_loop_join(a, input_types, entry)
                 && is_expression_fit_for_for_loop_join(b, input_types, entry)

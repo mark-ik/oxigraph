@@ -203,3 +203,57 @@ fn a_service_does_not_know_the_outer_variables() {
         }
     }
 }
+
+#[test]
+fn volatile_bind_runs_before_the_join_duplicates_rows() {
+    let iri = |s: &str| NamedNode::new(format!("http://example.com/{s}")).unwrap();
+    let mut dataset = Dataset::new();
+    for (s, p, count) in [
+        ("s0", "p", 2),
+        ("s0", "q", 1),
+        ("s1", "q", 1),
+        ("s2", "q", 1),
+        ("s0", "r", 4),
+        ("s", "p", 2),
+    ] {
+        for i in 0..count {
+            dataset.insert(Quad::new(
+                iri(s),
+                iri(p),
+                Literal::from(i64::from(i)),
+                GraphName::DefaultGraph,
+            ));
+        }
+    }
+    let query = SparqlParser::new()
+        .with_prefix("", "http://example.com/")
+        .unwrap()
+        .parse_query(
+            "SELECT ?a ?w WHERE { { ?s :p ?a ; :q ?b . BIND(STR(UUID()) AS ?w) } ?s :r ?c }",
+        )
+        .unwrap();
+    for estimates in [Estimates::Unknown, Estimates::Exact]
+        .into_iter()
+        .chain((0..50).map(Estimates::Random))
+    {
+        let QueryResults::Solutions(rows) = QueryEvaluator::new()
+            .prepare(&query)
+            .execute(WithEstimates::new(&dataset, estimates))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let ids: Vec<_> = rows
+            .map(|row| {
+                let row = row.unwrap();
+                (row.get("a").unwrap().clone(), row.get("w").unwrap().clone())
+            })
+            .collect();
+        assert_eq!(ids.len(), 8);
+        for (a, id) in &ids {
+            for (other, b) in &ids {
+                assert_eq!(a == other, id == b, "{estimates:?}");
+            }
+        }
+    }
+}
