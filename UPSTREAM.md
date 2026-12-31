@@ -5,7 +5,7 @@
 `mark-ik/0.6` starts at upstream [b3b209d7](https://github.com/oxigraph/oxigraph/commit/b3b209d73d7d600cc34ec31e77933054c92fb540).
 This is a migration candidate, not the published family dependency.
 `mark-ik/0.5` remains available with its own history and patch ledger.
-Mere's standards and scale plan S12, D33 to D53 governs the migration.
+Mere's standards and scale plan S12, D33 to D73 governs the migration.
 
 ## Differences
 
@@ -25,6 +25,8 @@ part of it.
 | e1334f13 | Reverses the grammar restriction in 03d22ff3 | Apply solution modifiers to ASK in both SPARQL editions. Retire when upstream accepts and evaluates them. |
 | e5a549e9 | Local regression; retains base behavior | GROUP_CONCAT requires explicit STR for non-text inputs. Recheck any change to conversion. |
 | df912e5c | 0.5 line bcba8a2e | Finish subject-only N3 statements so they do not replace the outer subject. Retire with equivalent parser behavior and regression coverage. |
+| e5165ca5 | Local, replaces the hidden-variable workaround on 0.5 | Scope labelled BNODE to the solution, independently of bindings and distinct counts. Retire with equivalent query, expression and update behavior. |
+| 371fd9c6 | Local test harness | Compare a single blank node bijection over all rows, including nested terms. Retire when the upstream checker detects split and merged identities. |
 
 ## Moving the fork
 
@@ -32,12 +34,9 @@ Keep published commits reachable. On an approved upstream change, compare
 the original regressions and the independent answer controls before removing
 any patch. Keep bug fixes distinct from the family's execution extensions.
 
-The upstream suite alone is insufficient. Its solution matcher compares
-blank nodes one row at a time. Check identities across the whole result,
-including W3C bnode01 and grouped distinct counts. Also check the subject of
-a statement surrounding an N3 formula containing a subject-only statement.
-The N3 correction is carried above. Labelled blank node scope and the
-whole-result check still need reconciliation.
+Keep the W3C bnode01, grouped distinct and nested-term controls as
+independent checks on the evaluator and the harness. Keep comparing
+the N3 subject on either side of an inner subject-only statement.
 
 Qualify against Rudof and Mere locally before moving the supplier branch.
 Include rule serialization, host grants, exact counts, cancellation, parser
