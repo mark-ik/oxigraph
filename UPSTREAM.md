@@ -45,6 +45,48 @@ part of it.
 | 8e4d16d4 | Local 0.6 callback compatibility | Avoid value pruning if a caller replaces an operator. Keep the ordinary number of evaluations. Retire with equivalent custom comparison support. |
 | 2ecb0bea | 0.5 line f5c07665, 3b7547fc and adf78c8a, adapted for 0.6 | Keep local bindings and the active graph across SERVICE and grouping. Keep the remote query independent of the local input. |
 | 24311cfa | 0.5 line a78e30bd | Preserve the projected column order for explicit SELECT *, including chained BINDs. Keep implicit projections sorted. |
+| 11c62ed2 | 0.5 line f530cd3b, adapted for 0.6 | Probe fixed terms and batch correlated value lookups, including a filter above LATERAL. Retire when upstream matches index reads, preserves duplicates, cancellation and custom operator calls. |
+| b526d18c | Local planner correction | Repeating a volatile binding in a lookup loop can give each duplicate a new UUID. Retire when the same bindings survive all estimates, including missing estimates. |
+
+## Comparing the optimizer with b3b209d7
+
+Keep the upstream actions, expected files and strict comparison unchanged.
+The raw optimizer suite reports 37 differences in 171 cases. All 37
+inputs use `SELECT *`. We keep the input column order for CSV consumers
+(24311cfa). Reordering patterns in an expected query can change the
+column order implied by its star. Two expectations, `filter_group_key`
+and `optional_cost_without_statistics`, spell out another order.
+
+The exceptions on this base are:
+
+`filter_group_key`, `filter_on_bind`, `filter_selectivity_and`,
+`filter_selectivity_equality`, `filter_selectivity_fallback`,
+`filter_selectivity_no_statistics`, `filter_selectivity_not_equal_selective`,
+`filter_selectivity_or`, `filter_selectivity_range`, `filter_selectivity_regex`,
+`filter_selectivity_same_term`, `filter_selectivity_string`, `iri_in_class`,
+`iri_in_predicate`, `join_enumeration`, `join_enumeration_bound_keys`,
+`join_enumeration_bushy_lookup`, `join_enumeration_components`,
+`join_enumeration_intermediate`, `join_enumeration_partial_statistics`,
+`join_enumeration_single_row`, `lateral_path_sparse`, `lateral_union_reordering`,
+`lateral_zero_length_path`, `lift_bind`, `lift_filter`, `lift_filter_bind`,
+`lift_optional_right`, `optional_bound_graph_multiple_triples`,
+`optional_cost_without_statistics`, `pair_bind`, `same_term_chain`,
+`statistics_bound_graph`, `statistics_bound_predicate`,
+`statistics_bound_subject`, `statistics_join_order`, `statistics_named_graph`.
+
+For each, require the actual outer projection to have the **input** order
+and the same variable multiset as the expected projection. All operations
+below it must match exactly with the action's own statistics, including
+the absence of statistics. Check this separately from the raw suite.
+An exception here does not excuse a different column, operation or answer.
+
+Run with and without optimization on Mere's index. Compare columns,
+duplicate rows and the groups sharing each generated ID. Use fixed inputs
+for volatile expressions and ordered controls for slices. Adding measured
+statistics to queries supplied without a dataset can change join order,
+filter placement and the choice between a lookup and a hash join. Record
+each change and measure both executions. Do not count those as upstream
+fixture mismatches.
 
 ## Moving the fork
 
