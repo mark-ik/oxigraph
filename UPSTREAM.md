@@ -37,6 +37,7 @@ part of it.
 | 3cede022 | Local algebra guard | Balance associative joins, UNION and conditions. Keep ordered OPTIONAL, MINUS and mixed dependencies inside the recursive depth budget without reassociating them. Retire when both planning modes handle the boundary safely. |
 | 3351006f | 0.5 line 832346c2 and 035b0ae3, adapted for 0.6 | Share self-checking cancellation across clones, stop ASK on cancellation and propagate errors through OFFSET. Keep 64-bit slice counters on Wasm. Upstream already covers the EXISTS controls. Retire with equivalent behavior. |
 | 6588f39a | Local flat sequence limit | Count flat patterns, bindings, alternatives and filters at their own scope. Default to 4,096, separately from nesting and algebra depth. Retire with equivalent configurable controls for queries and updates. |
+| 7a86f4ee | Local lexical access for templates | Expose just the variable and keyword tokens with byte ranges. Check SERVICE before prefix resolution and avoid replacing quoted or commented path text. Retire with equivalent lexer access. |
 
 ## Moving the fork
 
