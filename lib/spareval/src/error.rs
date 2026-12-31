@@ -43,6 +43,9 @@ pub enum QueryEvaluationError {
     #[cfg(feature = "sparql-12")]
     #[error("The SPARQL dataset returned a triple term that is not a valid RDF 1.2 term")]
     InvalidStorageTripleTerm,
+    /// The operators exhausted the shared byte limit.
+    #[error("The SPARQL operation exceeded its memory limit")]
+    MemoryLimit,
     #[error("The SPARQL operation has been cancelled")]
     Cancelled,
     #[doc(hidden)]
@@ -66,7 +69,7 @@ impl QueryEvaluationError {
             | QueryEvaluationError::Unexpected(_) => true,
             #[cfg(feature = "sparql-12")]
             QueryEvaluationError::InvalidStorageTripleTerm => true,
-            QueryEvaluationError::Cancelled => false,
+            QueryEvaluationError::Cancelled | QueryEvaluationError::MemoryLimit => false,
         }
     }
 }

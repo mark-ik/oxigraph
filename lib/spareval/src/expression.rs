@@ -59,6 +59,16 @@ struct Labels {
 }
 
 impl BlankNodeScope {
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.get().map_or(0, |labels| {
+            let others = labels.others.borrow();
+            size_of::<Labels>()
+                + labels.first.len()
+                + others.capacity() * size_of::<(OxString, BlankNode)>()
+                + others.keys().map(OxString::len).sum::<usize>()
+        })
+    }
+
     fn resolve(&self, label: OxString) -> BlankNode {
         let labels = self.0.get_or_init(|| {
             Box::new(Labels {
@@ -2498,7 +2508,7 @@ fn compile_pattern(pattern: &str, flags: Option<&str>) -> Option<Regex> {
 }
 
 /// Equality operator (=)
-fn equals(a: &ExpressionTerm, b: &ExpressionTerm) -> Option<bool> {
+pub(crate) fn equals(a: &ExpressionTerm, b: &ExpressionTerm) -> Option<bool> {
     match a {
         ExpressionTerm::NamedNode(_)
         | ExpressionTerm::BlankNode(_)

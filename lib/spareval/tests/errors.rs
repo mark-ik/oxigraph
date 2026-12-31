@@ -178,3 +178,25 @@ fn nothing_is_read_after_a_cancellation() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn repeated_value_probes_stop_at_the_first_hit_and_propagate_later_errors() {
+    for negation in ["", "NOT"] {
+        let query = |values: &str| {
+            format!(
+                "SELECT ?b {{ VALUES ?b {{ {values} }} FILTER({negation} EXISTS {{ ?c <urn:age> ?d FILTER(?d = ?b) }}) }}"
+            )
+        };
+        // Three ordinary reads, then reuse the first candidate. Do not
+        // consume the failing tail just to populate an index.
+        let (error, reads) = first_error(&query("0 0 0 0 0 0"), 4, false);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(reads, 4);
+        let (error, reads) = first_error(&query("0 0 0 0 0 1"), 4, false);
+        assert!(matches!(error, Some(QueryEvaluationError::Dataset(_))));
+        assert_eq!(reads, 5);
+        let (error, reads) = first_error(&query("0 0 0 0 0 1"), 4, true);
+        assert!(matches!(error, Some(QueryEvaluationError::Cancelled)));
+        assert_eq!(reads, 5);
+    }
+}
