@@ -241,7 +241,7 @@ impl SparqlEvaluator {
     /// Registers a graph-aware function. See [QueryEvaluator::with_contextual_function].
     #[inline]
     pub fn with_contextual_function(
-        mut self,
+        self,
         name: NamedNode,
         evaluator: impl Fn(
             &FunctionContext,
@@ -251,7 +251,30 @@ impl SparqlEvaluator {
         + Sync
         + 'static,
     ) -> Self {
-        self.inner = self.inner.with_contextual_function(name, evaluator);
+        self.with_contextual_function_options(name, Vec::new(), evaluator)
+    }
+
+    /// Like [`Self::with_contextual_function`], with explicit optional positions.
+    /// An ordinary SPARQL expression error at an optional position is passed
+    /// as absence. Other positions keep the ordinary callback rules.
+    /// Execution errors, such as
+    /// cancellation or exhausted budgets, always propagate.
+    #[must_use]
+    pub fn with_contextual_function_options(
+        mut self,
+        name: NamedNode,
+        optional: Vec<bool>,
+        evaluator: impl Fn(
+            &FunctionContext,
+            &[Option<ExpressionTerm>],
+        ) -> Result<Option<ExpressionTerm>, QueryEvaluationError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .with_contextual_function_options(name, optional, evaluator);
         self
     }
 

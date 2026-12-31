@@ -149,3 +149,31 @@ fn shared_time_survives_multiple_executions_and_standalone_expressions() {
         }
     }
 }
+
+#[test]
+fn only_explicitly_optional_positions_accept_expression_errors() {
+    let evaluator = QueryEvaluator::new()
+        .with_contextual_function(iri("urn:stop"), |_, _| Err(QueryEvaluationError::Cancelled))
+        .with_contextual_function_options(iri("urn:show"), vec![false, true], |_, args| {
+            Ok(Some(args[1].is_none().into()))
+        });
+    for e in modes(evaluator) {
+        let found = rows(
+            &e,
+            "SELECT (<urn:show>(1, 1/0) AS ?optional)
+            (<urn:show>(1/0, 1) AS ?required)
+            (<urn:show>(1, <urn:x-rudof:unbound>) AS ?iri) WHERE {}",
+        )
+        .unwrap();
+        assert_eq!(found[0].get("optional"), Some(&Literal::from(true).into()));
+        assert!(found[0].get("required").is_none());
+        assert_eq!(found[0].get("iri"), Some(&Literal::from(false).into()));
+        assert!(matches!(
+            rows(
+                &e,
+                "SELECT (COALESCE(<urn:show>(1,<urn:stop>()),2) AS ?v) WHERE {}"
+            ),
+            Err(QueryEvaluationError::Cancelled)
+        ));
+    }
+}

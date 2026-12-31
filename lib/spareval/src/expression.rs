@@ -41,7 +41,7 @@ type ContextualFunction = dyn Fn(
 #[derive(Clone)]
 pub enum CustomFunction {
     Strict(Arc<StrictFunction>),
-    Contextual(Arc<ContextualFunction>),
+    Contextual(Arc<ContextualFunction>, Arc<[bool]>),
 }
 
 const REGEX_SIZE_LIMIT: usize = 1_000_000;
@@ -247,19 +247,23 @@ where
                         }
                         Ok(function(&values))
                     })),
-                    CustomFunction::Contextual(function) => {
+                    CustomFunction::Contextual(function, optional) => {
                         let graph_context = context.build_function_context();
-                        let direct_variables = parameters
+                        let accepts_absence = parameters
                             .iter()
-                            .map(|arg| matches!(arg, Expression::Variable(_)))
+                            .enumerate()
+                            .map(|(index, arg)| {
+                                matches!(arg, Expression::Variable(_))
+                                    || optional.get(index) == Some(&true)
+                            })
                             .collect::<Vec<_>>();
                         Ok(Rc::new(move |tuple| {
                             let call = graph_context(tuple)?;
                             call.cancellation_token.ensure_alive()?;
                             let mut values = Vec::with_capacity(args.len());
-                            for (evaluate, direct) in args.iter().zip(&direct_variables) {
+                            for (evaluate, accepts) in args.iter().zip(&accepts_absence) {
                                 let value = evaluate(tuple)?;
-                                if value.is_none() && !direct {
+                                if value.is_none() && !accepts {
                                     return Ok(None);
                                 }
                                 values.push(value);

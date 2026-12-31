@@ -207,7 +207,7 @@ impl QueryEvaluator {
     /// (for example, cancellation). A later registration replaces an earlier one.
     #[must_use]
     pub fn with_contextual_function(
-        mut self,
+        self,
         name: NamedNode,
         evaluator: impl Fn(
             &FunctionContext,
@@ -217,8 +217,31 @@ impl QueryEvaluator {
         + Sync
         + 'static,
     ) -> Self {
-        self.custom_functions
-            .insert(name, CustomFunction::Contextual(Arc::new(evaluator)));
+        self.with_contextual_function_options(name, Vec::new(), evaluator)
+    }
+
+    /// Like [`Self::with_contextual_function`], with explicit optional positions.
+    /// An ordinary SPARQL expression error at an optional position is passed
+    /// as absence. Other positions keep the ordinary callback rules.
+    /// Execution errors, such as
+    /// cancellation or exhausted budgets, always propagate.
+    #[must_use]
+    pub fn with_contextual_function_options(
+        mut self,
+        name: NamedNode,
+        optional: Vec<bool>,
+        evaluator: impl Fn(
+            &FunctionContext,
+            &[Option<ExpressionTerm>],
+        ) -> Result<Option<ExpressionTerm>, QueryEvaluationError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.custom_functions.insert(
+            name,
+            CustomFunction::Contextual(Arc::new(evaluator), optional.into()),
+        );
         self
     }
 
@@ -735,7 +758,7 @@ impl PreparedQuery<'_> {
                 &|name| {
                     matches!(
                         self.evaluator.custom_functions.get(name),
-                        Some(CustomFunction::Contextual(_))
+                        Some(CustomFunction::Contextual(..))
                     )
                 },
             );
@@ -860,7 +883,7 @@ impl<'a> PreparedDeleteInsertUpdate<'a> {
                 &|name| {
                     matches!(
                         self.evaluator.custom_functions.get(name),
-                        Some(CustomFunction::Contextual(_))
+                        Some(CustomFunction::Contextual(..))
                     )
                 },
             );
