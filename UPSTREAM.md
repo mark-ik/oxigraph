@@ -35,6 +35,7 @@ part of it.
 | eb5d2077 | Local diagnostics | Keep Unicode columns and unwrapped messages alongside upstream byte offsets and columns. Retire on equivalent structured ranges. |
 | 046566f5 | Local query limits and execution | Check lexical nesting and operator chains before recursion. Plan long basic joins in balanced batches and evaluate flat filters and dependent BIND runs without a recursive frame per operation. Retire on native and Wasm parity through cleanup. |
 | 3cede022 | Local algebra guard | Balance associative joins, UNION and conditions. Keep ordered OPTIONAL, MINUS and mixed dependencies inside the recursive depth budget without reassociating them. Retire when both planning modes handle the boundary safely. |
+| 3351006f | 0.5 line 832346c2 and 035b0ae3, adapted for 0.6 | Share self-checking cancellation across clones, stop ASK on cancellation and propagate errors through OFFSET. Keep 64-bit slice counters on Wasm. Upstream already covers the EXISTS controls. Retire with equivalent behavior. |
 
 ## Moving the fork
 
