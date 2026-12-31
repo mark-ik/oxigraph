@@ -40,6 +40,9 @@ part of it.
 | 7a86f4ee | Local lexical access for templates | Expose just the variable and keyword tokens with byte ranges. Check SERVICE before prefix resolution and avoid replacing quoted or commented path text. Retire with equivalent lexer access. |
 | 60469f4c | Local lexer configuration | The recursive Logos backend can overflow the stack on one Unicode token. Use its iterative backend until the default handles long tokens safely on native and Wasm. |
 | 79f0011a | 0.5 line 58002557, adapted for 0.6 | Share confirmed result text, check during GROUP_CONCAT and final copies, and leave room for the OxString header. Retire when the upstream iterator offers bounded cancellation through the last result and shared text. |
+| 4323f9f0 | 0.5 line 3ba755af, b629db00 and f530cd3b, adapted for 0.6 | Bound retained bytes and check cancellation within joins, sorts and aggregates. Use value candidates and lazy EXISTS probes. Retire with equivalent limits, multiplicity, read-error behavior and measured plans. |
+| 4365cd83 | 0.5 line 1430b243, adapted for 0.6 | Ask the dataset for exact counts, including groups and single-term DISTINCT where safe. Retire when upstream supports the same exact index operations and scope, independently of planning estimates. |
+| 8e4d16d4 | Local 0.6 callback compatibility | Avoid value pruning if a caller replaces an operator. Keep the ordinary number of evaluations. Retire with equivalent custom comparison support. |
 
 ## Moving the fork
 
