@@ -27,6 +27,9 @@ part of it.
 | df912e5c | 0.5 line bcba8a2e | Finish subject-only N3 statements so they do not replace the outer subject. Retire with equivalent parser behavior and regression coverage. |
 | e5165ca5 | Local, replaces the hidden-variable workaround on 0.5 | Scope labelled BNODE to the solution, independently of bindings and distinct counts. Retire with equivalent query, expression and update behavior. |
 | 371fd9c6 | Local test harness | Compare a single blank node bijection over all rows, including nested terms. Retire when the upstream checker detects split and merged identities. |
+| 8d500b16 | 0.5 reader through 7a813cd6, including 9692b955 | Retain streaming expansion, correct root graph placement, context work limits and caching, direction and expansion options under the 0.6 parser. Retire on independent expansion agreement and equivalent controls. |
+| 90a4c2e2 | Local regression; retains base dataset behavior | Preserve written decimal spellings and distinguish calculated decimal zero from 0.0. The binary Store is not the index used for this comparison. |
+| bcdb3a36 | Local evaluation extension | Supply active graph, explicit missing arguments, cancellation and a shared clock without exposing a dataset. Keep graph-dependent calls inside their lexical scopes through optimization. Retire with equivalent callback and planning behavior. |
 
 ## Moving the fork
 
