@@ -47,6 +47,7 @@ part of it.
 | 24311cfa | 0.5 line a78e30bd | Preserve the projected column order for explicit SELECT *, including chained BINDs. Keep implicit projections sorted. |
 | 11c62ed2 | 0.5 line f530cd3b, adapted for 0.6 | Probe fixed terms and batch correlated value lookups, including a filter above LATERAL. Retire when upstream matches index reads, preserves duplicates, cancellation and custom operator calls. |
 | b526d18c | Local planner correction | Repeating a volatile binding in a lookup loop can give each duplicate a new UUID. Retire when the same bindings survive all estimates, including missing estimates. |
+| 6c024fd5 | Local planner correction | Hide outer bindings not projected by a subquery. Retire when BOUND under LATERAL agrees with unoptimized evaluation for both projected and hidden names. |
 
 ## Comparing the optimizer with b3b209d7
 
