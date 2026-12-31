@@ -8,6 +8,7 @@ use chumsky::span::Spanned;
 pub(super) struct Limits {
     pub nesting: usize,
     pub operators: usize,
+    pub flat_sequence: usize,
 }
 
 impl Default for Limits {
@@ -15,6 +16,7 @@ impl Default for Limits {
         Self {
             nesting: 128,
             operators: 256,
+            flat_sequence: 4096,
         }
     }
 }

@@ -37,6 +37,7 @@ pub struct AlgebraBuilder<'a> {
     prefixes: HashMap<OxString, Iri<OxString>>,
     custom_aggregate_functions: &'a HashSet<NamedNode>,
     max_depth: usize,
+    max_flat_sequence: usize,
     buffer: String,
     variable_allocator: FreshVariableAllocator<'a>,
     blank_node_allocator: FreshBlankNodeAllocator<'a>,
@@ -47,10 +48,11 @@ impl<'a> AlgebraBuilder<'a> {
         base_iri: Option<Iri<OxString>>,
         prefixes: HashMap<OxString, Iri<OxString>>,
         custom_aggregate_functions: &'a HashSet<NamedNode>,
-        max_depth: usize,
+        limits: &crate::limits::Limits,
     ) -> Self {
         Self {
-            max_depth,
+            max_depth: limits.operators,
+            max_flat_sequence: limits.flat_sequence,
             base_iri,
             prefixes,
             custom_aggregate_functions,
@@ -634,6 +636,23 @@ impl<'a> AlgebraBuilder<'a> {
         })
     }
 
+    fn check_flat_sequence(
+        &self,
+        count: usize,
+        span: SimpleSpan,
+    ) -> Result<(), AlgebraBuilderError> {
+        if count > self.max_flat_sequence {
+            return Err(AlgebraBuilderError::new(
+                span,
+                format!(
+                    "More than {} operations in a flat sequence",
+                    self.max_flat_sequence
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn build_graph_pattern(
         &mut self,
         mut graph_pattern: ast::GraphPattern<'a>,
@@ -663,6 +682,8 @@ impl<'a> AlgebraBuilder<'a> {
                 let mut bind_scope = None;
                 let mut joins = Vec::new();
                 let mut steps = 0;
+                let mut joined_patterns = 0;
+                let mut bindings = 0;
                 let group_span = elements.last().map(|item| item.span);
                 for element in elements {
                     if matches!(&element.inner, ast::GraphPatternElement::Triples(t) if t.is_empty())
@@ -686,12 +707,20 @@ impl<'a> AlgebraBuilder<'a> {
                             return Err(depth_error(element.span, self.max_depth));
                         }
                         g = combine_joins(g, take(&mut joins));
+                        joined_patterns = 0;
+                        bindings = 0;
                     }
                     if !matches!(
                         element.inner,
                         ast::GraphPatternElement::Bind(..) | ast::GraphPatternElement::Filter(_)
                     ) {
                         bind_scope = None;
+                        if !ordered
+                            && !matches!(element.inner, ast::GraphPatternElement::Triples(_))
+                        {
+                            joined_patterns += 1;
+                            self.check_flat_sequence(joined_patterns, element.span)?;
+                        }
                     }
                     match element.inner {
                         ast::GraphPatternElement::Optional(p) => {
@@ -715,6 +744,10 @@ impl<'a> AlgebraBuilder<'a> {
                                         })
                                         .collect(),
                                 );
+                                // Lifted filters no longer pass through the inner group.
+                                if let Some(extra) = filters.get(self.max_flat_sequence) {
+                                    self.check_flat_sequence(filters.len(), extra.span)?;
+                                }
                             }
                             g = QueryExpression::LeftJoin {
                                 left: Box::new(g),
@@ -739,6 +772,8 @@ impl<'a> AlgebraBuilder<'a> {
                             }
                         }
                         ast::GraphPatternElement::Bind(expression, var) => {
+                            bindings += 1;
+                            self.check_flat_sequence(bindings, element.span)?;
                             let variable = Self::build_variable(var);
                             let scope = bind_scope.get_or_insert_with(|| {
                                 let mut scope = HashSet::new();
@@ -765,6 +800,7 @@ impl<'a> AlgebraBuilder<'a> {
                             };
                         }
                         ast::GraphPatternElement::Filter(expr) => {
+                            self.check_flat_sequence(conditions.len() + 1, element.span)?;
                             let expr = self.build_expression_without_aggregates(
                                 expr,
                                 "Aggregation functions cannot be used in FILTER",
@@ -798,6 +834,8 @@ impl<'a> AlgebraBuilder<'a> {
                                     }
                                 }
                             }
+                            joined_patterns += translated_triple_patterns.len();
+                            self.check_flat_sequence(joined_patterns, element.span)?;
                             let mut bgp = Vec::new();
                             for pattern in translated_triple_patterns {
                                 match pattern {
@@ -829,6 +867,7 @@ impl<'a> AlgebraBuilder<'a> {
                             }
                         }
                         ast::GraphPatternElement::Union(elements) => {
+                            self.check_flat_sequence(elements.len(), element.span)?;
                             joins.push(
                                 combine_flat(
                                     elements

@@ -68,6 +68,17 @@ impl SparqlParser {
         self
     }
 
+    /// Sets the maximum operations in one flat sequence (default 4096).
+    /// Counts joined patterns (including each object in a property list),
+    /// UNION alternatives, consecutive bindings and group filters separately.
+    /// A VALUES table is one operation regardless of its number of rows.
+    /// This does not raise the nesting or recursive operator limits.
+    #[inline]
+    pub fn with_max_flat_sequence(mut self, limit: usize) -> Self {
+        self.limits.flat_sequence = limit;
+        self
+    }
+
     /// Provides an IRI that could be used to resolve the operation relative IRIs.
     ///
     /// ```
@@ -148,7 +159,7 @@ impl SparqlParser {
             self.base_iri.clone(),
             self.prefixes.clone(),
             &self.custom_aggregate_functions,
-            self.limits.operators,
+            &self.limits,
         )
         .build_query(ast)
         .map_err(|e| SparqlSyntaxError::from_algebra_builder(e, query))
@@ -173,7 +184,7 @@ impl SparqlParser {
             self.base_iri.clone(),
             self.prefixes.clone(),
             &self.custom_aggregate_functions,
-            self.limits.operators,
+            &self.limits,
         )
         .build_update(ast)
         .map_err(|e| SparqlSyntaxError::from_algebra_builder(e, update))
