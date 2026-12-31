@@ -43,6 +43,8 @@ part of it.
 | 4323f9f0 | 0.5 line 3ba755af, b629db00 and f530cd3b, adapted for 0.6 | Bound retained bytes and check cancellation within joins, sorts and aggregates. Use value candidates and lazy EXISTS probes. Retire with equivalent limits, multiplicity, read-error behavior and measured plans. |
 | 4365cd83 | 0.5 line 1430b243, adapted for 0.6 | Ask the dataset for exact counts, including groups and single-term DISTINCT where safe. Retire when upstream supports the same exact index operations and scope, independently of planning estimates. |
 | 8e4d16d4 | Local 0.6 callback compatibility | Avoid value pruning if a caller replaces an operator. Keep the ordinary number of evaluations. Retire with equivalent custom comparison support. |
+| 2ecb0bea | 0.5 line f5c07665, 3b7547fc and adf78c8a, adapted for 0.6 | Keep local bindings and the active graph across SERVICE and grouping. Keep the remote query independent of the local input. |
+| 24311cfa | 0.5 line a78e30bd | Preserve the projected column order for explicit SELECT *, including chained BINDs. Keep implicit projections sorted. |
 
 ## Moving the fork
 
