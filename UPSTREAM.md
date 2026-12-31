@@ -33,6 +33,7 @@ part of it.
 | 05719f9a | 0.5 reader 2553580a | Carry the set of rdf:ID values across fragments of one document. Retire with equivalent duplicate-ID checks across splits. |
 | eb5d2077 | Local diagnostics | Keep Unicode columns and unwrapped messages alongside upstream byte offsets and columns. Retire on equivalent structured ranges. |
 | 046566f5 | Local query limits and execution | Check lexical nesting and operator chains before recursion. Plan long basic joins in balanced batches and evaluate flat filters and dependent BIND runs without a recursive frame per operation. Retire on native and Wasm parity through cleanup. |
+| 3cede022 | Local algebra guard | Balance associative joins, UNION and conditions. Keep ordered OPTIONAL, MINUS and mixed dependencies inside the recursive depth budget without reassociating them. Retire when both planning modes handle the boundary safely. |
 
 ## Moving the fork
 
