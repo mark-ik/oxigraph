@@ -890,8 +890,9 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 let label = eval_node_label(query_expression);
                 match query_expression {
                     QueryExpression::Join { left, right, .. }
-                        if comparison
-                            .is_some_and(|expr| value_pair(left, right, expr).is_some()) =>
+                        if comparison.is_some_and(|expr| {
+                            value_pair(left, right, expr, &self.custom_functions).is_some()
+                        }) =>
                     {
                         format!("{label} [value index]")
                     }
@@ -900,7 +901,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                         right,
                         expression,
                         ..
-                    } if value_pair(left, right, expression).is_some() => {
+                    } if value_pair(left, right, expression, &self.custom_functions).is_some() => {
                         if matches!(left.as_ref(), QueryExpression::Values { .. })
                             && matches!(right.as_ref(), QueryExpression::QuadPattern { .. })
                         {
@@ -913,7 +914,12 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                         }
                     }
                     QueryExpression::Filter { inner, expression }
-                        if crate::values::correlated_equality(inner, expression).is_some() =>
+                        if crate::values::correlated_equality(
+                            inner,
+                            expression,
+                            &self.custom_functions,
+                        )
+                        .is_some() =>
                     {
                         format!("{label} [repeated value lookup]")
                     }
@@ -1345,7 +1351,8 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         encoded_variables: &mut Vec<Variable>,
         stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
     ) -> Result<InternalTupleEvaluator<'a, D::InternalTerm>, QueryEvaluationError> {
-        let pair = comparison.and_then(|expr| value_pair(left, right, expr));
+        let pair =
+            comparison.and_then(|expr| value_pair(left, right, expr, &self.custom_functions));
         let (left_key, right_key) = if let Some((a, b, same)) = pair {
             (
                 Some(self.value_evaluator(a, same, encoded_variables, stat_children)?),
@@ -1510,7 +1517,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
     ) -> Result<InternalTupleEvaluator<'a, D::InternalTerm>, QueryEvaluationError> {
         let reverse = matches!(left, QueryExpression::Values { .. })
             && matches!(right, QueryExpression::QuadPattern { .. });
-        let pair = value_pair(left, right, expression);
+        let pair = value_pair(left, right, expression, &self.custom_functions);
         let (left_key, right_key) = if let Some((a, b, same)) = pair {
             (
                 Some(self.value_evaluator(a, same, encoded_variables, stat_children)?),
@@ -1601,7 +1608,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         stat_children.push(child_stats);
         let child = child?;
         if let Some((right, condition, a, b, same, positive)) =
-            crate::values::correlated_equality(inner, expression)
+            crate::values::correlated_equality(inner, expression, &self.custom_functions)
         {
             let (scan, stats) = self.query_expression_evaluator(right, encoded_variables);
             stat_children.push(stats);

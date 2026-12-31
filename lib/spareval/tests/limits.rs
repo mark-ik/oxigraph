@@ -351,3 +351,47 @@ fn a_wide_sort_and_a_single_aggregate_are_charged() {
         ));
     }
 }
+
+#[test]
+fn overridden_comparisons_cannot_prune_candidates() {
+    let data = people();
+    let cases = [
+        (
+            "SELECT * { VALUES ?b { 50 51 } ?c <age> ?d FILTER(?b = ?d) }",
+            2 * PEOPLE,
+        ),
+        (
+            "SELECT * { VALUES ?b { 50 51 } OPTIONAL { ?c <age> ?d FILTER(?b = ?d) } }",
+            2 * PEOPLE,
+        ),
+        (
+            "SELECT * { VALUES ?b { 50 51 52 53 54 55 } FILTER EXISTS { ?c <age> ?d FILTER(?b = ?d) } }",
+            6,
+        ),
+    ];
+    for evaluator in [
+        QueryEvaluator::new(),
+        QueryEvaluator::new().without_optimizations(),
+    ] {
+        let evaluator =
+            evaluator.with_custom_function(spargebra::vocab::sparql::EQUALS, |_| Some(true.into()));
+        for (q, expected) in cases {
+            assert_eq!(count(&evaluator, &data, q).unwrap(), expected, "{q}");
+        }
+    }
+}
+
+#[test]
+fn overridden_arithmetic_runs_once_per_comparison() {
+    let data = people();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&calls);
+    let evaluator =
+        QueryEvaluator::new().with_custom_function(spargebra::vocab::sparql::ADD, move |args| {
+            hits.fetch_add(1, Ordering::Relaxed);
+            args.first().cloned()
+        });
+    let q = "SELECT * { VALUES ?b { 1 2 } ?c <age> ?d FILTER(?b + 0 = ?d) }";
+    assert_eq!(count(&evaluator, &data, q).unwrap(), 200);
+    assert_eq!(calls.load(Ordering::Relaxed), 2 * PEOPLE);
+}

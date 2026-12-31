@@ -3,7 +3,7 @@
 use crate::dataset::ExpressionTerm;
 use crate::error::QueryEvaluationError;
 use crate::eval::InternalTuple;
-use crate::expression::ExpressionEvaluator;
+use crate::expression::{CustomFunctionRegistry, ExpressionEvaluator};
 use spargebra::vocab::sparql;
 use sparopt::algebra::{Expression, QueryExpression};
 
@@ -16,6 +16,7 @@ pub(crate) fn value_pair<'a>(
     left: &QueryExpression,
     right: &QueryExpression,
     expression: &'a Expression,
+    functions: &CustomFunctionRegistry,
 ) -> Option<(&'a Expression, &'a Expression, bool)> {
     let Expression::FunctionCall(name, args) = expression else {
         return None;
@@ -24,7 +25,9 @@ pub(crate) fn value_pair<'a>(
         return None;
     }
     let [a, b] = args.as_slice() else { return None };
-    if !scalar(a) || !scalar(b) {
+    // A caller can replace even a built-in. Then the ordinary hashes
+    // may omit matches or change the number of calls to an operand.
+    if functions.contains_key(name) || !scalar(a, functions) || !scalar(b, functions) {
         return None;
     }
     let mut lhs = std::collections::HashSet::new();
@@ -58,6 +61,7 @@ pub(crate) fn value_pair<'a>(
 pub(crate) fn correlated_equality<'a>(
     outer: &QueryExpression,
     test: &'a Expression,
+    functions: &CustomFunctionRegistry,
 ) -> Option<(
     &'a QueryExpression,
     &'a Expression,
@@ -68,6 +72,7 @@ pub(crate) fn correlated_equality<'a>(
 )> {
     let (expression, positive) = if let Expression::FunctionCall(f, args) = test
         && *f == sparql::LOGICAL_NOT
+        && !functions.contains_key(f)
         && let [arg] = args.as_slice()
     {
         (arg, false)
@@ -94,11 +99,11 @@ pub(crate) fn correlated_equality<'a>(
     if common {
         return None;
     }
-    let (a, b, same) = value_pair(outer, inner, expression)?;
+    let (a, b, same) = value_pair(outer, inner, expression, functions)?;
     Some((inner, expression, a, b, same, positive))
 }
 
-fn scalar(e: &Expression) -> bool {
+fn scalar(e: &Expression, functions: &CustomFunctionRegistry) -> bool {
     match e {
         Expression::Variable(_) | Expression::Literal(_) | Expression::NamedNode(_) => true,
         Expression::FunctionCall(f, args)
@@ -107,7 +112,7 @@ fn scalar(e: &Expression) -> bool {
                 || *f == sparql::MULTIPLY
                 || *f == sparql::DIVIDE =>
         {
-            args.iter().all(scalar)
+            !functions.contains_key(f) && args.iter().all(|arg| scalar(arg, functions))
         }
         _ => false,
     }
