@@ -68,6 +68,7 @@ impl<R: TokenRecognizer> Lexer<R> {
                 offset: 0,
                 line: 0,
                 column: 0,
+                character_column: 0,
             },
         }
     }
@@ -121,19 +122,8 @@ impl<R: TokenRecognizer> Lexer<R> {
             "The lexer tried to consumed {consumed} bytes but only {} bytes are readable",
             data.len()
         );
-        let (new_line_jumps, line_offset) = match &result {
-            Some(Ok(token)) if !R::token_contains_line_jumps(token) => {
-                (0, u64::try_from(consumed).unwrap())
-            }
-            _ => Self::find_number_of_line_jumps_and_size_of_last_line(&data[..consumed]),
-        };
-        self.position.offset += u64::try_from(consumed).unwrap();
-        self.position.line += new_line_jumps;
-        if new_line_jumps > 0 {
-            self.position.column = line_offset;
-        } else {
-            self.position.column += line_offset;
-        }
+        let multiline = !matches!(&result, Some(Ok(token)) if !R::token_contains_line_jumps(token));
+        self.position = Self::advance(self.position, &data[..consumed], multiline);
         (
             read + consumed,
             result.map(|result| {
@@ -166,28 +156,37 @@ impl<R: TokenRecognizer> Lexer<R> {
         offset_range: Range<usize>,
         data: &[u8],
     ) -> Range<TextPosition> {
-        let (start_extra_line_jumps, mut start_last_line_size) =
-            Self::find_number_of_line_jumps_and_size_of_last_line(&data[..offset_range.start]);
-        if start_extra_line_jumps == 0 {
-            start_last_line_size += previous_position.column;
-        }
-        let (end_extra_line_jumps, mut end_last_line_size) =
-            Self::find_number_of_line_jumps_and_size_of_last_line(&data[..offset_range.end]);
-        if end_extra_line_jumps == 0 {
-            end_last_line_size += previous_position.column;
-        }
         Range {
-            start: TextPosition {
-                line: previous_position.line + start_extra_line_jumps,
-                column: start_last_line_size,
-                offset: previous_position.offset + u64::try_from(offset_range.start).unwrap(),
-            },
-            end: TextPosition {
-                line: previous_position.line + end_extra_line_jumps,
-                column: end_last_line_size,
-                offset: previous_position.offset + u64::try_from(offset_range.end).unwrap(),
-            },
+            start: Self::advance(*previous_position, &data[..offset_range.start], true),
+            end: Self::advance(*previous_position, &data[..offset_range.end], true),
         }
+    }
+
+    fn advance(mut at: TextPosition, bytes: &[u8], multiline: bool) -> TextPosition {
+        let mut start = 0;
+        if multiline {
+            for pos in memchr2_iter(b'\r', b'\n', bytes) {
+                if bytes[pos] == b'\r' || pos == 0 || bytes[pos - 1] != b'\r' {
+                    at.line += 1;
+                }
+                start = pos + 1;
+            }
+            if start != 0 {
+                at.column = 0;
+                at.character_column = 0;
+            }
+        }
+        let tail = &bytes[start..];
+        let characters = if tail.is_ascii() {
+            tail.len()
+        } else {
+            // A UTF-8 continuation byte never begins a new character.
+            tail.iter().filter(|&&b| b & 0xc0 != 0x80).count()
+        };
+        at.character_column += u64::try_from(characters).unwrap();
+        at.column += u64::try_from(tail.len()).unwrap();
+        at.offset += u64::try_from(bytes.len()).unwrap();
+        at
     }
 
     fn skip_whitespaces_and_comments(
@@ -223,6 +222,7 @@ impl<R: TokenRecognizer> Lexer<R> {
         self.position.offset += u64::try_from(comment_size).unwrap();
         self.position.line += 1;
         self.position.column = 0;
+        self.position.character_column = 0;
         (read + comment_size, Some(true))
     }
 
@@ -233,6 +233,7 @@ impl<R: TokenRecognizer> Lexer<R> {
                 b' ' | b'\t' => {
                     self.position.offset += 1;
                     self.position.column += 1;
+                    self.position.character_column += 1;
                 }
                 b'\r' => {
                     // We look for \n for Windows line end style
@@ -248,12 +249,14 @@ impl<R: TokenRecognizer> Lexer<R> {
                     self.position.offset += u64::from(increment);
                     self.position.line += 1;
                     self.position.column = 0;
+                    self.position.character_column = 0;
                     return (i + 1, Some(true));
                 }
                 b'\n' => {
                     self.position.offset += 1;
                     self.position.line += 1;
                     self.position.column = 0;
+                    self.position.character_column = 0;
                     return (i + 1, Some(true));
                 }
                 _ => return (i, Some(false)),
@@ -262,22 +265,6 @@ impl<R: TokenRecognizer> Lexer<R> {
             // TODO: SIMD
         }
         (i, is_ending.then_some(false)) // We return None if there is not enough data
-    }
-
-    fn find_number_of_line_jumps_and_size_of_last_line(bytes: &[u8]) -> (u64, u64) {
-        let mut num_of_jumps = 0;
-        let mut last_jump_pos = 0;
-        for pos in memchr2_iter(b'\r', b'\n', bytes) {
-            // Count CRLF as a single line jump.
-            if bytes[pos] == b'\r' || pos == 0 || bytes[pos - 1] != b'\r' {
-                num_of_jumps += 1;
-            }
-            last_jump_pos = pos + 1;
-        }
-        (
-            num_of_jumps,
-            (bytes.len() - last_jump_pos).try_into().unwrap(),
-        )
     }
 }
 

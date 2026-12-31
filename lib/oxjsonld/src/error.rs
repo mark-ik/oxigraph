@@ -58,6 +58,14 @@ impl JsonLdSyntaxError {
         }
     }
 
+    /// The diagnostic without a formatted position prefix.
+    pub fn message(&self) -> &str {
+        match &self.0 {
+            SyntaxErrorKind::Json(e) => e.message(),
+            SyntaxErrorKind::Msg { msg, .. } => msg,
+        }
+    }
+
     /// The location of the error inside the file.
     pub fn location(&self) -> Option<Range<TextPosition>> {
         match &self.0 {

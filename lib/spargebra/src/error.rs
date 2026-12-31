@@ -85,6 +85,9 @@ pub struct TextPosition {
     pub line: u64,
     /// The byte offset from the start of the line, measured in UTF-8 bytes.
     pub column: u64,
+    /// Number of Unicode scalar values since the start of the line.
+    /// This counts code points, not screen cells or UTF-16 code units.
+    pub character_column: u64,
     /// The byte offset from the start of the input.
     pub offset: u64,
 }
@@ -98,15 +101,27 @@ impl TextPosition {
     }
 
     fn from_text_position(text: &str, position: usize) -> TextPosition {
-        let mut line_count = 0;
-        let mut previous_line = "";
-        for line in text[..position].split('\n') {
-            line_count += 1;
-            previous_line = line;
+        let prefix = &text.as_bytes()[..position];
+        let mut line = 0;
+        let mut start = 0;
+        for (i, &byte) in prefix.iter().enumerate() {
+            if matches!(byte, b'\r' | b'\n') {
+                if byte == b'\r' || i == 0 || prefix[i - 1] != b'\r' {
+                    line += 1;
+                }
+                start = i + 1;
+            }
         }
+        let tail = &prefix[start..];
         TextPosition {
-            line: line_count - 1,
-            column: previous_line.len().try_into().unwrap(),
+            line,
+            column: tail.len().try_into().unwrap(),
+            character_column: tail
+                .iter()
+                .filter(|&&b| b & 0xc0 != 0x80)
+                .count()
+                .try_into()
+                .unwrap(),
             offset: position.try_into().unwrap(),
         }
     }

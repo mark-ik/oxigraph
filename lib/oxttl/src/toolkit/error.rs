@@ -8,6 +8,9 @@ pub struct TextPosition {
     pub line: u64,
     /// The byte offset from the start of the line, measured in UTF-8 bytes.
     pub column: u64,
+    /// Number of Unicode scalar values since the start of the line.
+    /// This counts code points, not screen cells or UTF-16 code units.
+    pub character_column: u64,
     /// The byte offset from the start of the input.
     pub offset: u64,
 }

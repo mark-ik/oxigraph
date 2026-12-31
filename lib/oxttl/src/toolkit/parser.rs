@@ -66,6 +66,7 @@ impl<RR: RuleRecognizer> Parser<RR> {
             last_location: TextPosition {
                 line: 0,
                 column: 0,
+                character_column: 0,
                 offset: 0,
             },
         }
