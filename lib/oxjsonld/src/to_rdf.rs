@@ -1,7 +1,10 @@
+use crate::DEFAULT_MAX_NESTING;
 use crate::context::{JsonLdLoadDocumentOptions, JsonLdRemoteDocument, JsonLdTermDefinition};
+use crate::context_cache::JsonLdContextCache;
 use crate::error::{JsonLdParseError, JsonLdSyntaxError};
 use crate::expansion::{JsonLdEvent, JsonLdExpansionConverter, JsonLdValue};
-use crate::profile::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet};
+use crate::nesting::JsonNesting;
+use crate::profile::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet, JsonLdRdfDirection};
 #[cfg(feature = "async-tokio")]
 use json_event_parser::TokioAsyncReaderJsonParser;
 use json_event_parser::{JsonEvent, ReaderJsonParser, SliceJsonParser, WriterJsonSerializer};
@@ -9,7 +12,7 @@ use oxiri::{Iri, IriParseError};
 #[cfg(feature = "rdf-12")]
 use oxrdf::BaseDirection;
 use oxrdf::vocab::{rdf, xsd};
-use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad};
+use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 use oxstr::OxString;
 use std::error::Error;
 use std::fmt::Write;
@@ -18,8 +21,14 @@ use std::iter::repeat_n;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::str;
 use std::str::FromStr;
+use std::sync::{Arc, atomic::AtomicUsize};
 #[cfg(feature = "async-tokio")]
 use tokio::io::AsyncRead;
+
+const RDF_DIRECTION: NamedNode =
+    NamedNode::new_const_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#direction");
+const RDF_LANGUAGE: NamedNode =
+    NamedNode::new_const_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#language");
 
 /// A [JSON-LD](https://www.w3.org/TR/json-ld/) parser.
 ///
@@ -68,6 +77,11 @@ pub struct JsonLdParser {
     profile: JsonLdProfileSet,
     base: Option<Iri<OxString>>,
     max_buffer_size: Option<usize>,
+    max_nesting: Option<usize>,
+    expand_context: Option<Vec<u8>>,
+    rdf_direction: JsonLdRdfDirection,
+    context_cache: Option<JsonLdContextCache>,
+    context_budget: Option<Arc<AtomicUsize>>,
 }
 
 impl JsonLdParser {
@@ -153,6 +167,126 @@ impl JsonLdParser {
     pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
         self.base = Some(Iri::parse(OxString::new_owned(base_iri))?);
         Ok(self)
+    }
+
+    /// JSON context to apply to the document before its own contexts.
+    ///
+    /// It is either a context or an object with a `@context` entry.
+    /// It is useful for example for the context that an HTTP `Link` header gives to a JSON document.
+    ///
+    /// It corresponds to the [`expandContext` option from the algorithm specification](https://www.w3.org/TR/json-ld-api/#dom-jsonldoptions-expandcontext).
+    ///
+    /// ```
+    /// use oxjsonld::JsonLdParser;
+    /// use oxrdf::NamedNode;
+    ///
+    /// let context = r#"{"@context": {"name": "http://schema.org/name"}}"#;
+    /// let file = r#"{"@id": "http://example.com/foo", "name": "Foo"}"#;
+    ///
+    /// let schema_name = NamedNode::new("http://schema.org/name")?;
+    /// let mut count = 0;
+    /// for quad in JsonLdParser::new()
+    ///     .with_expand_context(context)
+    ///     .for_slice(file)
+    /// {
+    ///     if quad?.predicate == schema_name {
+    ///         count += 1;
+    ///     }
+    /// }
+    /// assert_eq!(1, count);
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    #[inline]
+    pub fn with_expand_context(mut self, context: impl Into<Vec<u8>>) -> Self {
+        self.expand_context = Some(context.into());
+        self
+    }
+
+    /// Sets how to write the base direction of the strings.
+    ///
+    /// It corresponds to the [`rdfDirection` option from the algorithm specification](https://www.w3.org/TR/json-ld-api/#dom-jsonldoptions-rdfdirection).
+    ///
+    /// ```
+    /// use oxjsonld::{JsonLdParser, JsonLdRdfDirection};
+    ///
+    /// let file = r#"{
+    ///     "@id": "http://example.com/foo",
+    ///     "http://schema.org/name": {"@value": "Foo", "@language": "en", "@direction": "ltr"}
+    /// }"#;
+    ///
+    /// for quad in JsonLdParser::new()
+    ///     .with_rdf_direction(JsonLdRdfDirection::I18nDatatype)
+    ///     .for_slice(file)
+    /// {
+    ///     assert_eq!(
+    ///         quad?.object.to_string(),
+    ///         "\"Foo\"^^<https://www.w3.org/ns/i18n#en_ltr>"
+    ///     );
+    /// }
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    #[inline]
+    pub fn with_rdf_direction(mut self, rdf_direction: JsonLdRdfDirection) -> Self {
+        self.rdf_direction = rdf_direction;
+        self
+    }
+
+    /// Sets the maximal number of JSON arrays and objects nested in each other, in the document and in each remote context.
+    ///
+    /// Parsing stops with an error at the first array or object past this limit.
+    /// The time and memory needed to parse a document can be proportional to its size multiplied by its nesting.
+    ///
+    /// By default, 128 nested arrays and objects are allowed.
+    ///
+    /// ```
+    /// use oxjsonld::JsonLdParser;
+    ///
+    /// let file = r#"{"http://example.com/p": {"http://example.com/p": {"@id": "http://example.com/o"}}}"#;
+    /// assert_eq!(JsonLdParser::new().for_slice(file).filter_map(Result::ok).count(), 2);
+    /// assert!(JsonLdParser::new().with_max_nesting(2).for_slice(file).any(|quad| quad.is_err()));
+    /// ```
+    #[inline]
+    pub fn with_max_nesting(mut self, max_nesting: usize) -> Self {
+        self.max_nesting = Some(max_nesting);
+        self
+    }
+
+    /// Takes the remote contexts that are in this cache already from there, and adds the other ones.
+    ///
+    /// See [`JsonLdContextCache`] for an example.
+    #[inline]
+    pub fn with_context_cache(mut self, context_cache: JsonLdContextCache) -> Self {
+        self.context_cache = Some(context_cache);
+        self
+    }
+
+    /// Limits the work that all contexts of the files can ask for.
+    ///
+    /// A context is processed each time that it is used, so a small file can ask for a lot of work.
+    /// It is counted in number of term definitions. To load a remote context and to copy the definitions
+    /// of an outer one count as some of them, and one that is in the [cache](JsonLdContextCache) already
+    /// processed counts as one. `budget` is counted down, and when it is used up
+    /// the contexts fail with [`JsonLdErrorCode::ContextOverflow`](crate::JsonLdErrorCode::ContextOverflow).
+    ///
+    /// Without a budget each single context has a limit of 2^20.
+    ///
+    /// ```
+    /// use oxjsonld::JsonLdParser;
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::AtomicUsize;
+    ///
+    /// let budget = Arc::new(AtomicUsize::new(100));
+    /// let parser = JsonLdParser::new().with_context_budget(budget);
+    /// let node = r#"{"@context": {"name": "http://schema.org/name"}, "name": "Foo"}"#;
+    /// assert_eq!(parser.clone().for_slice(node).filter_map(Result::ok).count(), 1);
+    ///
+    /// let nodes = format!("[{}]", [node; 100].join(","));
+    /// assert!(parser.for_slice(&nodes).any(|quad| quad.is_err()));
+    /// ```
+    #[inline]
+    pub fn with_context_budget(mut self, budget: Arc<AtomicUsize>) -> Self {
+        self.context_budget = Some(budget);
+        self
     }
 
     /// Parses a JSON-LD file from a [`Read`] implementation.
@@ -297,15 +431,23 @@ impl JsonLdParser {
     fn into_inner(self) -> InternalJsonLdParser {
         InternalJsonLdParser {
             expansion: JsonLdExpansionConverter::new(
-                self.base,
+                self.base
+                    .map(|iri| Iri::parse_unchecked(iri.as_str().to_owned())),
                 self.profile.contains(JsonLdProfile::Streaming),
                 self.lenient,
                 self.processing_mode,
+                self.expand_context,
+                self.max_nesting.unwrap_or(DEFAULT_MAX_NESTING),
+                self.context_cache.unwrap_or_default(),
+                self.context_budget,
             ),
+            nesting: JsonNesting::new(self.max_nesting.unwrap_or(DEFAULT_MAX_NESTING)),
             expanded_events: Vec::new(),
             to_rdf: JsonLdToRdfConverter {
                 state: vec![JsonLdToRdfState::Graph(Some(GraphName::DefaultGraph))],
                 lenient: self.lenient,
+                rdf_direction: self.rdf_direction,
+                replay: Vec::new(),
             },
             results: Vec::new(),
             errors: Vec::new(),
@@ -787,7 +929,7 @@ impl SliceJsonLdParser<'_> {
 ///
 /// See [`ReaderJsonLdParser::prefixes`].
 pub struct JsonLdPrefixesIter<'a> {
-    term_definitions: std::collections::hash_map::Iter<'a, OxString, JsonLdTermDefinition>,
+    term_definitions: std::collections::hash_map::Iter<'a, String, JsonLdTermDefinition>,
     lenient: bool,
 }
 
@@ -820,10 +962,20 @@ struct InternalJsonLdParser {
     results: Vec<Quad>,
     errors: Vec<JsonLdSyntaxError>,
     is_end: bool,
+    nesting: JsonNesting,
 }
 
 impl InternalJsonLdParser {
     fn pop_result(&mut self) -> Option<Result<Quad, JsonLdSyntaxError>> {
+        while !self.is_end
+            && self.results.is_empty()
+            && self.errors.is_empty()
+            && self
+                .expansion
+                .replay_event(&mut self.expanded_events, &mut self.errors)
+        {
+            self.flush();
+        }
         if let Some(error) = self.errors.pop() {
             return Some(Err(error));
         }
@@ -836,15 +988,24 @@ impl InternalJsonLdParser {
             return Ok(());
         };
 
+        if let Err(error) = self.nesting.check(&event) {
+            self.errors.push(error);
+            self.is_end = true;
+            return Ok(());
+        }
         self.expansion
             .convert_event(event, &mut self.expanded_events, &mut self.errors);
+        self.flush();
+        Ok(())
+    }
+
+    fn flush(&mut self) {
         for event in self.expanded_events.drain(..) {
             self.to_rdf.convert_event(event, &mut self.results);
         }
         // Pop buffered results in the order they were produced.
         self.results.reverse();
         self.errors.reverse();
-        Ok(())
     }
 
     fn base_iri(&self) -> Option<&str> {
@@ -857,6 +1018,26 @@ impl InternalJsonLdParser {
             lenient: self.to_rdf.lenient,
         }
     }
+}
+
+fn is_only_graph(events: &[JsonLdEvent]) -> bool {
+    let [JsonLdEvent::StartGraph, body @ .., JsonLdEvent::EndGraph] = events else {
+        return false;
+    };
+    let mut depth = 1;
+    for event in body {
+        match event {
+            JsonLdEvent::StartGraph => depth += 1,
+            JsonLdEvent::EndGraph => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            _ => (),
+        }
+    }
+    depth == 1
 }
 
 enum JsonLdToRdfState {
@@ -879,10 +1060,20 @@ enum JsonLdToRdfState {
 struct JsonLdToRdfConverter {
     state: Vec<JsonLdToRdfState>,
     lenient: bool,
+    rdf_direction: JsonLdRdfDirection,
+    /// Buffered events that are ready to be converted, the first one at the end
+    replay: Vec<JsonLdEvent>,
 }
 
 impl JsonLdToRdfConverter {
     fn convert_event(&mut self, event: JsonLdEvent, results: &mut Vec<Quad>) {
+        self.convert_single_event(event, results);
+        while let Some(event) = self.replay.pop() {
+            self.convert_single_event(event, results);
+        }
+    }
+
+    fn convert_single_event(&mut self, event: JsonLdEvent, results: &mut Vec<Quad>) {
         #[expect(clippy::expect_used)]
         let state = self.state.pop().expect("Empty stack");
         match state {
@@ -897,16 +1088,22 @@ impl JsonLdToRdfConverter {
                             self.state
                                 .push(JsonLdToRdfState::StartObject { buffer, nesting });
                         } else {
-                            let id = self.convert_named_or_blank_node(id);
+                            let id = id.and_then(|id| self.convert_named_or_blank_node(id));
                             self.emit_quads_for_new_object(id.as_ref(), results);
                             self.state.push(JsonLdToRdfState::Object(id));
-                            for event in buffer {
-                                self.convert_event(event, results);
-                            }
+                            // Converting the events here would recurse for each nested object
+                            self.replay.extend(buffer.into_iter().rev());
                         }
                     }
-                    JsonLdEvent::EndObject => {
-                        if nesting > 0 {
+                    JsonLdEvent::EndObject | JsonLdEvent::EndRootGraphObject => {
+                        if nesting == 0
+                            && matches!(event, JsonLdEvent::EndRootGraphObject)
+                            && is_only_graph(&buffer)
+                        {
+                            let graph_events = buffer.len() - 2;
+                            self.replay
+                                .extend(buffer.into_iter().rev().skip(1).take(graph_events));
+                        } else if nesting > 0 {
                             buffer.push(JsonLdEvent::EndObject);
                             self.state.push(JsonLdToRdfState::StartObject {
                                 buffer,
@@ -917,11 +1114,9 @@ impl JsonLdToRdfConverter {
                             self.emit_quads_for_new_object(id.as_ref(), results);
                             if !buffer.is_empty() {
                                 self.state.push(JsonLdToRdfState::Object(id));
-                                for event in buffer {
-                                    self.convert_event(event, results);
-                                }
                                 // We properly end after playing the buffer
-                                self.convert_event(JsonLdEvent::EndObject, results);
+                                self.replay.push(JsonLdEvent::EndObject);
+                                self.replay.extend(buffer.into_iter().rev());
                             }
                         }
                     }
@@ -975,7 +1170,8 @@ impl JsonLdToRdfConverter {
                     self.state.push(JsonLdToRdfState::Object(id));
                     self.state.push(JsonLdToRdfState::Included);
                 }
-                JsonLdEvent::StartObject
+                JsonLdEvent::EndRootGraphObject
+                | JsonLdEvent::StartObject
                 | JsonLdEvent::Value { .. }
                 | JsonLdEvent::Json(_)
                 | JsonLdEvent::EndProperty
@@ -1001,10 +1197,7 @@ impl JsonLdToRdfConverter {
                     direction,
                 } => {
                     self.state.push(state);
-                    self.emit_quad_for_new_literal(
-                        self.convert_literal(value, language, direction, r#type),
-                        results,
-                    )
+                    self.emit_quads_for_new_value(value, language, direction, r#type, results)
                 }
                 JsonLdEvent::Json(value) => {
                     self.state.push(state);
@@ -1021,6 +1214,7 @@ impl JsonLdToRdfConverter {
                 JsonLdEvent::StartProperty { .. }
                 | JsonLdEvent::Id(_)
                 | JsonLdEvent::Type(_)
+                | JsonLdEvent::EndRootGraphObject
                 | JsonLdEvent::EndObject
                 | JsonLdEvent::StartGraph
                 | JsonLdEvent::EndGraph
@@ -1043,10 +1237,7 @@ impl JsonLdToRdfConverter {
                     direction,
                 } => {
                     self.add_new_list_node_state(current_node, results);
-                    self.emit_quad_for_new_literal(
-                        self.convert_literal(value, language, direction, r#type),
-                        results,
-                    )
+                    self.emit_quads_for_new_value(value, language, direction, r#type, results)
                 }
                 JsonLdEvent::Json(value) => {
                     self.add_new_list_node_state(current_node, results);
@@ -1074,7 +1265,8 @@ impl JsonLdToRdfConverter {
                     // TODO: this is bad
                     self.state.push(JsonLdToRdfState::List(current_node));
                 }
-                JsonLdEvent::EndObject
+                JsonLdEvent::EndRootGraphObject
+                | JsonLdEvent::EndObject
                 | JsonLdEvent::StartProperty { .. }
                 | JsonLdEvent::EndProperty
                 | JsonLdEvent::Id(_)
@@ -1092,7 +1284,13 @@ impl JsonLdToRdfConverter {
                         nesting: 0,
                     });
                 }
-                JsonLdEvent::Value { .. } | JsonLdEvent::Json(_) => {
+                // Without a property only the nodes say something
+                JsonLdEvent::Value { .. }
+                | JsonLdEvent::Json(_)
+                | JsonLdEvent::StartList
+                | JsonLdEvent::EndList
+                | JsonLdEvent::StartSet
+                | JsonLdEvent::EndSet => {
                     self.state.push(state);
                 }
                 JsonLdEvent::EndGraph => (),
@@ -1101,11 +1299,8 @@ impl JsonLdToRdfConverter {
                 | JsonLdEvent::EndProperty
                 | JsonLdEvent::Id(_)
                 | JsonLdEvent::Type(_)
+                | JsonLdEvent::EndRootGraphObject
                 | JsonLdEvent::EndObject
-                | JsonLdEvent::StartList
-                | JsonLdEvent::EndList
-                | JsonLdEvent::StartSet
-                | JsonLdEvent::EndSet
                 | JsonLdEvent::StartIncluded
                 | JsonLdEvent::EndIncluded => unreachable!(),
             },
@@ -1128,6 +1323,7 @@ impl JsonLdToRdfConverter {
                 | JsonLdEvent::EndProperty
                 | JsonLdEvent::Id(_)
                 | JsonLdEvent::Type(_)
+                | JsonLdEvent::EndRootGraphObject
                 | JsonLdEvent::EndObject
                 | JsonLdEvent::StartList
                 | JsonLdEvent::EndList
@@ -1149,14 +1345,68 @@ impl JsonLdToRdfConverter {
             (self.last_subject(), self.last_predicate())
         {
             results.push(if reverse {
-                Quad::new(id.clone(), predicate, subject, graph_name.clone())
+                Quad::new(id.clone(), predicate, subject.clone(), graph_name.clone())
             } else {
-                Quad::new(subject, predicate, id.clone(), graph_name.clone())
+                Quad::new(subject.clone(), predicate, id.clone(), graph_name.clone())
             })
         }
     }
 
-    fn emit_quad_for_new_literal(&self, literal: Option<Literal>, results: &mut Vec<Quad>) {
+    fn emit_quads_for_new_value(
+        &self,
+        value: JsonLdValue,
+        language: Option<String>,
+        direction: Option<&'static str>,
+        r#type: Option<String>,
+        results: &mut Vec<Quad>,
+    ) {
+        let (Some(direction), JsonLdRdfDirection::CompoundLiteral) =
+            (direction, self.rdf_direction)
+        else {
+            self.emit_quad_for_new_literal(
+                self.convert_literal(value, language, direction, r#type),
+                results,
+            );
+            return;
+        };
+        let Some(value) = self.convert_literal(value, None, None, None) else {
+            return;
+        };
+        let language = if let Some(language) = language {
+            let Some(language) = self.normalize_language(language) else {
+                return;
+            };
+            Some(language)
+        } else {
+            None
+        };
+        let id = BlankNode::default();
+        let quads_count = results.len();
+        self.emit_quad_for_new_literal(Some(id.clone()), results);
+        if results.len() == quads_count {
+            return;
+        }
+        let Some(graph_name) = self.last_graph_name() else {
+            return;
+        };
+        results.push(Quad::new(id.clone(), rdf::VALUE, value, graph_name.clone()));
+        if let Some(language) = language {
+            results.push(Quad::new(
+                id.clone(),
+                RDF_LANGUAGE,
+                Literal::from(language),
+                graph_name.clone(),
+            ));
+        }
+        results.push(Quad::new(
+            id,
+            RDF_DIRECTION,
+            Literal::from(direction),
+            graph_name.clone(),
+        ));
+    }
+
+    fn emit_quad_for_new_literal(&self, literal: Option<impl Into<Term>>, results: &mut Vec<Quad>) {
         let Some(literal) = literal else {
             return;
         };
@@ -1172,7 +1422,12 @@ impl JsonLdToRdfConverter {
         if reverse {
             return;
         }
-        results.push(Quad::new(subject, predicate, literal, graph_name.clone()))
+        results.push(Quad::new(
+            subject.clone(),
+            predicate,
+            literal,
+            graph_name.clone(),
+        ))
     }
 
     fn add_new_list_node_state(
@@ -1197,7 +1452,7 @@ impl JsonLdToRdfConverter {
             .push(JsonLdToRdfState::List(Some(new_node.into())));
     }
 
-    fn convert_named_or_blank_node(&self, value: OxString) -> Option<NamedOrBlankNode> {
+    fn convert_named_or_blank_node(&self, value: String) -> Option<NamedOrBlankNode> {
         Some(if let Some(bnode_id) = value.strip_prefix("_:") {
             if self.lenient {
                 Some(BlankNode::new_unchecked(OxString::new_owned(bnode_id)))
@@ -1210,7 +1465,7 @@ impl JsonLdToRdfConverter {
         })
     }
 
-    fn convert_named_node(&self, value: OxString) -> Option<NamedNode> {
+    fn convert_named_node(&self, value: String) -> Option<NamedNode> {
         if self.lenient {
             Some(NamedNode::new_unchecked(value))
         } else {
@@ -1218,24 +1473,50 @@ impl JsonLdToRdfConverter {
         }
     }
 
-    #[cfg_attr(not(feature = "rdf-12"), expect(unused_variables))]
+    /// Validates the language and puts it in lower case, `None` if it is invalid.
+    fn normalize_language(&self, language: String) -> Option<String> {
+        if self.lenient {
+            Some(language.to_ascii_lowercase())
+        } else {
+            let literal = Literal::new_language_tagged("", language).ok()?;
+            Some(literal.language()?.into())
+        }
+    }
+
     fn convert_literal(
         &self,
         value: JsonLdValue,
-        language: Option<OxString>,
+        language: Option<String>,
         direction: Option<&'static str>,
-        r#type: Option<OxString>,
+        r#type: Option<String>,
     ) -> Option<Literal> {
         let r#type = if let Some(t) = r#type {
             Some(self.convert_named_node(t)?)
         } else {
             None
         };
-        let (value, datatype) = match value {
+        if let (Some(direction), JsonLdRdfDirection::I18nDatatype) = (direction, self.rdf_direction)
+        {
+            let value = self.convert_literal(value, None, None, None)?;
+            let language = if let Some(language) = language {
+                self.normalize_language(language)?
+            } else {
+                String::new()
+            };
+            return Some(Literal::new_typed_unchecked(
+                OxString::new_owned(value.value()),
+                NamedNode::new_unchecked(format!(
+                    "https://www.w3.org/ns/i18n#{language}_{direction}"
+                )),
+            ));
+        }
+        Some(match value {
             JsonLdValue::String(value) => {
                 if let Some(language) = language {
                     #[cfg(feature = "rdf-12")]
-                    if let Some(direction) = direction {
+                    if let (Some(direction), JsonLdRdfDirection::DirLangString) =
+                        (direction, self.rdf_direction)
+                    {
                         if r#type.is_some_and(|t| t != rdf::DIR_LANG_STRING) {
                             return None; // Expansion already returns an error
                         }
@@ -1256,16 +1537,16 @@ impl JsonLdToRdfConverter {
                     if r#type.is_some_and(|t| t != rdf::LANG_STRING) {
                         return None; // Expansion already returns an error
                     }
-                    return if self.lenient {
-                        Some(Literal::new_language_tagged_unchecked(value, language))
+                    if self.lenient {
+                        Literal::new_language_tagged_unchecked(value, language)
                     } else {
-                        Literal::new_language_tagged(value, language).ok()
-                    };
+                        Literal::new_language_tagged(value, language).ok()?
+                    }
+                } else if let Some(datatype) = r#type {
+                    self.new_typed_literal(value.into(), datatype)?
+                } else {
+                    Literal::from(value)
                 }
-                let Some(datatype) = r#type else {
-                    return Some(value.into());
-                };
-                (value, datatype)
             }
             JsonLdValue::Number(value) => {
                 if language.is_some() {
@@ -1275,22 +1556,29 @@ impl JsonLdToRdfConverter {
                     &value,
                     r#type.as_ref().is_some_and(|t| *t == xsd::DOUBLE),
                 )
-                .unwrap_or(RdfJsonNumber::Double(value));
+                .unwrap_or(RdfJsonNumber::Double(value.into()));
                 match value {
-                    RdfJsonNumber::Integer(value) => (value, r#type.unwrap_or(xsd::INTEGER)),
-                    RdfJsonNumber::Double(value) => (value, r#type.unwrap_or(xsd::DOUBLE)),
+                    RdfJsonNumber::Integer(value) => {
+                        self.new_typed_literal(value, r#type.unwrap_or(xsd::INTEGER))?
+                    }
+                    RdfJsonNumber::Double(value) => {
+                        self.new_typed_literal(value, r#type.unwrap_or(xsd::DOUBLE))?
+                    }
                 }
             }
             JsonLdValue::Boolean(value) => {
                 if language.is_some() {
                     return None; // Expansion already returns an error
                 }
-                (
+                self.new_typed_literal(
                     if value { "true" } else { "false" }.into(),
                     r#type.unwrap_or(xsd::BOOLEAN),
-                )
+                )?
             }
-        };
+        })
+    }
+
+    fn new_typed_literal(&self, value: OxString, datatype: NamedNode) -> Option<Literal> {
         if self.lenient {
             Some(Literal::new_typed_unchecked(value, datatype))
         } else {
@@ -1310,17 +1598,17 @@ impl JsonLdToRdfConverter {
         )
     }
 
-    fn last_subject(&self) -> Option<NamedOrBlankNode> {
+    fn last_subject(&self) -> Option<&NamedOrBlankNode> {
         for state in self.state.iter().rev() {
             match state {
                 JsonLdToRdfState::Object(id) => {
-                    return id.clone();
+                    return id.as_ref();
                 }
                 JsonLdToRdfState::StartObject { .. } => {
                     unreachable!()
                 }
                 JsonLdToRdfState::Property { .. } => (),
-                JsonLdToRdfState::List(id) => return id.clone(),
+                JsonLdToRdfState::List(id) => return id.as_ref(),
                 JsonLdToRdfState::Graph(_) | JsonLdToRdfState::Included => {
                     return None;
                 }
@@ -1489,5 +1777,171 @@ fn serialize_canonical_json(
                 writer.serialize_event(event).unwrap();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiple_type_scoped_contexts_apply_in_lexical_order() {
+        let document = r#"{
+            "@context": {
+                "A": {
+                    "@id": "https://example.com/A",
+                    "@context": {
+                        "first": "https://example.com/first",
+                        "choice": "https://example.com/earlier-choice"
+                    }
+                },
+                "B": {
+                    "@id": "https://example.com/B",
+                    "@context": {
+                        "second": "https://example.com/second",
+                        "choice": "https://example.com/later-choice"
+                    }
+                },
+                "child": "https://example.com/child"
+            },
+            "@id": "https://example.com/root",
+            "@type": ["B", "A"],
+            "first": "A",
+            "second": "B",
+            "choice": "applied last",
+            "child": {
+                "@id": "https://example.com/nested",
+                "first": "outside the type scope",
+                "second": "outside the type scope"
+            }
+        }"#;
+        let mut actual: Vec<_> = JsonLdParser::new()
+            .for_slice(document.as_bytes())
+            .map(|quad| quad.unwrap().to_string())
+            .collect();
+        actual.sort();
+        assert_eq!(
+            actual,
+            [
+                "<https://example.com/root> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.com/A>",
+                "<https://example.com/root> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.com/B>",
+                "<https://example.com/root> <https://example.com/child> <https://example.com/nested>",
+                "<https://example.com/root> <https://example.com/first> \"A\"",
+                "<https://example.com/root> <https://example.com/later-choice> \"applied last\"",
+                "<https://example.com/root> <https://example.com/second> \"B\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_xsd_number() {
+        assert_eq!(
+            canonicalize_xsd_number("12", false),
+            Some(RdfJsonNumber::Integer("12".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("-12", false),
+            Some(RdfJsonNumber::Integer("-12".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("1", true),
+            Some(RdfJsonNumber::Double("1.0E0".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("1", true),
+            Some(RdfJsonNumber::Double("1.0E0".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("+1", true),
+            Some(RdfJsonNumber::Double("1.0E0".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("-1", true),
+            Some(RdfJsonNumber::Double("-1.0E0".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("12", true),
+            Some(RdfJsonNumber::Double("1.2E1".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("-12", true),
+            Some(RdfJsonNumber::Double("-1.2E1".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("12.3456E3", false),
+            Some(RdfJsonNumber::Double("1.23456E4".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("12.3456e3", false),
+            Some(RdfJsonNumber::Double("1.23456E4".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("-12.3456E3", false),
+            Some(RdfJsonNumber::Double("-1.23456E4".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("12.34E-3", false),
+            Some(RdfJsonNumber::Double("1.234E-2".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("12.340E-3", false),
+            Some(RdfJsonNumber::Double("1.234E-2".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("0.01234E-1", false),
+            Some(RdfJsonNumber::Double("1.234E-3".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("1.0", false),
+            Some(RdfJsonNumber::Integer("1".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("1.0E0", false),
+            Some(RdfJsonNumber::Integer("1".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("0.01E2", false),
+            Some(RdfJsonNumber::Integer("1".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("1E2", false),
+            Some(RdfJsonNumber::Integer("100".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("1E20", false),
+            Some(RdfJsonNumber::Integer("100000000000000000000".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("10.0E19", false),
+            Some(RdfJsonNumber::Integer("100000000000000000000".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("-1E20", false),
+            Some(RdfJsonNumber::Integer("-100000000000000000000".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("-1E21", false),
+            Some(RdfJsonNumber::Double("-1.0E21".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("1E21", false),
+            Some(RdfJsonNumber::Double("1.0E21".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("0", false),
+            Some(RdfJsonNumber::Integer("0".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("0", true),
+            Some(RdfJsonNumber::Double("0.0E0".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("-0", true),
+            Some(RdfJsonNumber::Double("0.0E0".into()))
+        );
+        assert_eq!(
+            canonicalize_xsd_number("0E-10", true),
+            Some(RdfJsonNumber::Double("0.0E0".into()))
+        );
     }
 }

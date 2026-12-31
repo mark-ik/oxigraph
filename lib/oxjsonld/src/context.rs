@@ -1,14 +1,17 @@
+use crate::context_cache::{JsonLdContextCache, LoadedContext};
+use crate::context_work::ContextWork;
 use crate::error::{JsonLdErrorCode, JsonLdSyntaxError};
-use crate::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet};
-use json_event_parser::{JsonEvent, JsonSyntaxError, SliceJsonParser};
+use crate::nesting::JsonNesting;
+use crate::{JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet, MAX_OPEN_TERM_DEFINITIONS};
+use json_event_parser::{JsonEvent, SliceJsonParser};
 use oxiri::{Iri, IriRef};
-use oxstr::{OxStr, OxString};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::slice;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 type LoadDocumentCallback = dyn Fn(
         &str,
@@ -21,31 +24,48 @@ type LoadDocumentCallback = dyn Fn(
 
 #[derive(Eq, PartialEq, Debug, Clone)]
 pub enum JsonNode {
-    String(OxString),
-    Number(OxString),
+    String(String),
+    Number(String),
     Boolean(bool),
     Null,
     Array(Vec<JsonNode>),
-    Object(HashMap<OxString, JsonNode>),
+    Object(HashMap<String, JsonNode>),
 }
 
 #[derive(Default, Clone)]
 pub struct JsonLdContext {
-    pub base_iri: Option<Iri<OxString>>,
-    pub original_base_url: Option<Iri<OxString>>,
-    pub vocabulary_mapping: Option<OxString>,
-    pub default_language: Option<OxString>,
+    pub base_iri: Option<Iri<String>>,
+    pub original_base_url: Option<Iri<String>>,
+    pub vocabulary_mapping: Option<String>,
+    pub default_language: Option<String>,
     pub default_direction: Option<&'static str>,
-    pub term_definitions: HashMap<OxString, JsonLdTermDefinition>,
+    pub term_definitions: Arc<HashMap<String, JsonLdTermDefinition>>,
     pub previous_context: Option<Arc<JsonLdContext>>,
+    /// The remote contexts that make this context out of an empty one, `None` if there is also something else in it
+    pub remote_contexts: Option<Vec<String>>,
 }
 
 impl JsonLdContext {
-    pub fn new_empty(original_base_url: Option<Iri<OxString>>) -> Self {
+    pub fn new_empty(original_base_url: Option<Iri<String>>) -> Self {
         JsonLdContext {
             base_iri: original_base_url.clone(),
             original_base_url,
-            ..Self::default()
+            vocabulary_mapping: None,
+            default_language: None,
+            default_direction: None,
+            term_definitions: Arc::default(),
+            previous_context: None,
+            remote_contexts: Some(Vec::new()),
+        }
+    }
+}
+
+impl Drop for JsonLdContext {
+    fn drop(&mut self) {
+        // Each null in a context that is not propagated adds a previous context, we avoid to recurse on them
+        let mut previous_context = self.previous_context.take();
+        while let Some(mut context) = previous_context.and_then(Arc::into_inner) {
+            previous_context = context.previous_context.take();
         }
     }
 }
@@ -53,26 +73,50 @@ impl JsonLdContext {
 #[derive(Clone)]
 pub struct JsonLdTermDefinition {
     // In the fields, None is unset Some(None) is set to null
-    pub iri_mapping: Option<Option<OxString>>,
+    pub iri_mapping: Option<Option<String>>,
     pub prefix_flag: bool,
     pub protected: bool,
     pub reverse_property: bool,
-    pub base_url: Option<Iri<OxString>>,
+    pub base_url: Option<Iri<String>>,
     pub context: Option<JsonNode>,
     pub container_mapping: &'static [&'static str],
     pub direction_mapping: Option<Option<&'static str>>,
-    pub index_mapping: Option<OxString>,
-    pub language_mapping: Option<Option<OxString>>,
-    pub nest_value: Option<OxString>,
-    pub type_mapping: Option<OxString>,
+    pub index_mapping: Option<String>,
+    pub language_mapping: Option<Option<String>>,
+    pub nest_value: Option<String>,
+    pub type_mapping: Option<String>,
 }
 
 pub struct JsonLdContextProcessor {
     pub processing_mode: JsonLdProcessingMode,
     pub lenient: bool, // Custom option to ignore invalid base IRIs
     pub max_context_recursion: usize,
-    pub remote_context_cache: Arc<Mutex<HashMap<OxString, (Option<Iri<OxString>>, JsonNode)>>>,
+    pub max_nesting: usize,
+    /// Number of term definitions being created, each of them being required by the previous one
+    pub open_term_definitions: AtomicUsize,
+    /// Number of IRIs that have been resolved against the base IRI of an active context
+    pub base_iri_uses: AtomicUsize,
+    pub work: ContextWork,
+    pub context_cache: JsonLdContextCache,
     pub load_document_callback: Option<Arc<LoadDocumentCallback>>,
+}
+
+/// Counts a term definition as being created until it gets dropped.
+struct OpenTermDefinition<'a>(&'a AtomicUsize);
+
+/// What the terms of a context share, also those that another one names before their turn
+pub struct TermDefinitions<'a> {
+    local_context: &'a HashMap<String, JsonNode>,
+    defined: HashMap<String, bool>,
+    base_url: Option<&'a Iri<String>>,
+    protected: bool,
+    override_protected: bool,
+}
+
+impl Drop for OpenTermDefinition<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Used to pass various options to the LoadDocumentCallback.
@@ -102,13 +146,36 @@ impl JsonLdRemoteDocument {
 }
 
 impl JsonLdContextProcessor {
-    /// [Context Processing Algorithm](https://www.w3.org/TR/json-ld-api/#algorithm)
-    pub fn process_context(
+    /// Processes a context of the document or of a term that it uses.
+    pub fn process_used_context(
         &self,
         active_context: &JsonLdContext,
         local_context: JsonNode,
-        base_url: Option<&Iri<OxString>>,
-        remote_contexts: &mut Vec<OxString>,
+        base_url: Option<&Iri<String>>,
+        override_protected: bool,
+        propagate: bool,
+        errors: &mut Vec<JsonLdSyntaxError>,
+    ) -> JsonLdContext {
+        self.work.start_context();
+        self.process_context(
+            active_context,
+            local_context,
+            base_url,
+            &mut Vec::new(),
+            override_protected,
+            propagate,
+            true,
+            errors,
+        )
+    }
+
+    /// [Context Processing Algorithm](https://www.w3.org/TR/json-ld-api/#algorithm)
+    fn process_context(
+        &self,
+        active_context: &JsonLdContext,
+        local_context: JsonNode,
+        base_url: Option<&Iri<String>>,
+        remote_contexts: &mut Vec<String>,
         override_protected: bool,
         mut propagate: bool,
         validate_scoped_context: bool,
@@ -141,13 +208,16 @@ impl JsonLdContextProcessor {
         };
         // 5)
         for context in local_context {
+            if !self.work.spend(1, errors) {
+                break;
+            }
             let mut context = match context {
                 // 5.1)
                 JsonNode::Null => {
                     // 5.1.1)
                     if !override_protected {
-                        for (name, def) in &active_context.term_definitions {
-                            if def.protected {
+                        for (name, def) in &*active_context.term_definitions {
+                            if def.protected && self.work.spend(1, errors) {
                                 errors.push(JsonLdSyntaxError::msg_and_code(format!("Definition of {name} will be overridden even if it's protected"), JsonLdErrorCode::InvalidContextNullification));
                             }
                         }
@@ -166,7 +236,7 @@ impl JsonLdContextProcessor {
                 JsonNode::String(context) => {
                     // 5.2.1)
                     let context = match self.resolve_iri(
-                        context,
+                        &context,
                         base_url,
                         JsonLdErrorCode::LoadingDocumentFailed,
                     ) {
@@ -182,29 +252,49 @@ impl JsonLdContextProcessor {
                     }
                     // 5.2.3)
                     if remote_contexts.len() >= self.max_context_recursion {
-                        errors.push(JsonLdSyntaxError::msg_and_code(
+                        self.work.stop(
                             format!(
                                 "This processor only allows {} remote context, threshold exceeded",
                                 self.max_context_recursion
                             ),
-                            JsonLdErrorCode::ContextOverflow,
-                        ));
-                        continue;
+                            errors,
+                        );
+                        break;
                     }
-                    let (loaded_context_base, loaded_context_content) =
-                        match self.load_remote_context(context.clone()) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                errors.push(e);
-                                continue;
-                            }
-                        };
-                    // 5.2.6)
+                    // Remote contexts that follow each other from an empty context always give the same
+                    let mut all_remote_contexts = result.remote_contexts.take().filter(|_| {
+                        remote_contexts.is_empty()
+                            && validate_scoped_context
+                            && result.previous_context.is_none()
+                    });
+                    if let Some(contexts) = &mut all_remote_contexts {
+                        contexts.push(context.clone());
+                        if !self.work.spend(contexts.len() / 32, errors) {
+                            break;
+                        }
+                        if let Some(mut processed) = self.context_cache.processed(contexts, self) {
+                            processed.base_iri = result.base_iri.take();
+                            processed.original_base_url = result.original_base_url.take();
+                            result = processed;
+                            continue;
+                        }
+                    }
+                    let error_count = errors.len();
+                    let base_iri_uses = self.base_iri_uses.load(Ordering::Relaxed);
                     remote_contexts.push(context.clone());
+                    let loaded_context = match self.load_remote_context(&context, errors) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            errors.push(e);
+                            remote_contexts.pop();
+                            continue;
+                        }
+                    };
+                    // 5.2.6)
                     result = self.process_context(
                         &result,
-                        loaded_context_content,
-                        loaded_context_base.as_ref(),
+                        loaded_context.content,
+                        loaded_context.base.as_ref(),
                         remote_contexts,
                         false,
                         true,
@@ -216,6 +306,14 @@ impl JsonLdContextProcessor {
                         Some(context),
                         "The remote context stack is invalid"
                     );
+                    result.remote_contexts = all_remote_contexts.filter(|_| {
+                        errors.len() == error_count
+                            && self.base_iri_uses.load(Ordering::Relaxed) == base_iri_uses
+                            && result.previous_context.is_none()
+                    });
+                    if result.remote_contexts.is_some() {
+                        self.context_cache.insert_processed(&result, self);
+                    }
                     continue;
                 }
                 // 5.3)
@@ -229,6 +327,7 @@ impl JsonLdContextProcessor {
                 // 5.4)
                 JsonNode::Object(context) => context,
             };
+            result.remote_contexts = None;
             // 5.5)
             if let Some(value) = context.remove("@version") {
                 // 5.5.1)
@@ -272,11 +371,9 @@ impl JsonLdContextProcessor {
                 };
                 // 5.6.3)
                 let import = match if let Some(base_url) = base_url {
-                    IriRef::parse(import.as_str())
-                        .and_then(|import| base_url.resolve(&import))
-                        .map(|url| url.into_inner().into())
+                    IriRef::parse(import.as_str()).and_then(|import| base_url.resolve(&import))
                 } else {
-                    Iri::parse(import.clone()).map(Iri::into_inner)
+                    Iri::parse(import.clone())
                 } {
                     Ok(import) => import,
                     Err(e) => {
@@ -288,8 +385,8 @@ impl JsonLdContextProcessor {
                     }
                 };
                 // 5.6.4)
-                let (_, loaded_context_content) = match self.load_remote_context(import.clone()) {
-                    Ok(r) => r,
+                let loaded_context_content = match self.load_remote_context(&import, errors) {
+                    Ok(r) => r.content,
                     Err(e) => {
                         errors.push(e);
                         continue;
@@ -327,13 +424,16 @@ impl JsonLdContextProcessor {
                     }
                     // 5.7.3) and 5.7.4)
                     JsonNode::String(value) => {
-                        result.base_iri = self
-                            .resolve_iri(
-                                value,
-                                result.base_iri.as_ref(),
-                                JsonLdErrorCode::InvalidBaseIri,
-                            )
-                            .ok();
+                        match self.resolve_iri(
+                            &value,
+                            result.base_iri.as_ref(),
+                            JsonLdErrorCode::InvalidBaseIri,
+                        ) {
+                            Ok(base_iri) => result.base_iri = Some(base_iri),
+                            // W3C's test li12 has an IRI with wrong characters, which is no base
+                            Err(_) if has_scheme(&value) => result.base_iri = None,
+                            Err(e) => errors.push(e),
+                        }
                     }
                     _ => errors.push(JsonLdSyntaxError::msg_and_code(
                         "@base value must be a string",
@@ -353,16 +453,17 @@ impl JsonLdContextProcessor {
                         if let Some(vocab) = self
                             .expand_iri(
                                 &mut result,
-                                value.clone(),
+                                value.as_str().into(),
                                 true,
                                 true,
                                 None,
-                                &mut HashMap::new(),
                                 errors,
                             )
-                            .filter(|iri| !has_keyword_form(iri))
+                            .filter(|iri| {
+                                !has_keyword_form(iri) && (self.lenient || has_scheme(iri))
+                            })
                         {
-                            result.vocabulary_mapping = Some(vocab);
+                            result.vocabulary_mapping = Some(vocab.into());
                         } else {
                             errors.push(JsonLdSyntaxError::msg_and_code(
                                 format!("Invalid @vocab '{value}'"),
@@ -456,16 +557,21 @@ impl JsonLdContextProcessor {
                     ))
                 }
             }
-            let mut defined = HashMap::new();
-            for term in context.keys() {
+            let mut definitions = TermDefinitions {
+                local_context: &context,
+                defined: HashMap::new(),
+                base_url,
+                protected,
+                override_protected,
+            };
+            // The order must not change between two runs: it decides how many definitions are open at the same time
+            let mut terms = context.keys().collect::<Vec<_>>();
+            terms.sort_unstable();
+            for term in terms {
                 self.create_term_definition(
                     &mut result,
-                    &context,
-                    term.clone(),
-                    &mut defined,
-                    base_url,
-                    protected,
-                    override_protected,
+                    &mut definitions,
+                    term,
                     remote_contexts,
                     errors,
                 )
@@ -479,17 +585,14 @@ impl JsonLdContextProcessor {
     fn create_term_definition(
         &self,
         active_context: &mut JsonLdContext,
-        local_context: &HashMap<OxString, JsonNode>,
-        term: OxString,
-        defined: &mut HashMap<OxString, bool>,
-        base_url: Option<&Iri<OxString>>,
-        protected: bool,
-        override_protected: bool,
-        remote_contexts: &mut Vec<OxString>,
+        definitions: &mut TermDefinitions<'_>,
+        term: &str,
+        remote_contexts: &mut Vec<String>,
         errors: &mut Vec<JsonLdSyntaxError>,
     ) {
+        let base_url = definitions.base_url;
         // 1)
-        if let Some(defined_value) = defined.get(&term) {
+        if let Some(defined_value) = definitions.defined.get(term) {
             if !defined_value {
                 errors.push(JsonLdSyntaxError::msg_and_code(
                     "Cyclic IRI mapping",
@@ -506,9 +609,26 @@ impl JsonLdContextProcessor {
             ));
             return;
         }
-        defined.insert(term.clone(), false);
+        // The first change to definitions that another context also has copies them
+        let is_shared = Arc::strong_count(&active_context.term_definitions) > 1;
+        let copied = active_context.term_definitions.len() * usize::from(is_shared);
+        if !self.work.spend(1 + copied / 16, errors) {
+            return;
+        }
+        let open_term_definitions = self.open_term_definitions.fetch_add(1, Ordering::Relaxed);
+        let _open_term_definition = OpenTermDefinition(&self.open_term_definitions);
+        if open_term_definitions >= MAX_OPEN_TERM_DEFINITIONS {
+            self.work.stop(
+                format!(
+                    "This processor only allows {MAX_OPEN_TERM_DEFINITIONS} term definitions that depend on each other, threshold exceeded on {term}"
+                ),
+                errors,
+            );
+            return;
+        }
+        definitions.defined.insert(term.into(), false);
         // 3)
-        let Some(value) = local_context.get(&term) else {
+        let Some(value) = definitions.local_context.get(term) else {
             unreachable!();
         };
         // 4)
@@ -564,9 +684,9 @@ impl JsonLdContextProcessor {
                 ));
                 return;
             }
-        } else if has_keyword_form(&term) {
+        } else if has_keyword_form(term) {
             // 5)
-            if is_keyword(&term) {
+            if is_keyword(term) {
                 errors.push(JsonLdSyntaxError::msg_and_code(
                     format!("{term} keyword can't be redefined in context"),
                     JsonLdErrorCode::KeywordRedefinition,
@@ -575,13 +695,13 @@ impl JsonLdContextProcessor {
             return;
         }
         // 6)
-        let previous_definition = active_context.term_definitions.remove(&term);
+        let previous_definition = Arc::make_mut(&mut active_context.term_definitions).remove(term);
         let value = match value {
             // 7)
-            JsonNode::Null => Cow::Owned([("@id".into(), JsonNode::Null)].into()),
+            JsonNode::Null => Cow::Owned([("@id".to_owned(), JsonNode::Null)].into()),
             // 8)
             JsonNode::String(id) => {
-                Cow::Owned([("@id".into(), JsonNode::String(id.clone()))].into())
+                Cow::Owned([("@id".to_owned(), JsonNode::String(id.clone()))].into())
             }
             // 9)
             JsonNode::Object(map) => Cow::Borrowed(map),
@@ -597,7 +717,7 @@ impl JsonLdContextProcessor {
         let mut definition = JsonLdTermDefinition {
             iri_mapping: None,
             prefix_flag: false,
-            protected,
+            protected: definitions.protected,
             reverse_property: false,
             base_url: None,
             context: None,
@@ -638,11 +758,10 @@ impl JsonLdContextProcessor {
             // 12.2)
             let Some(r#type) = self.expand_iri(
                 active_context,
-                r#type.clone(),
+                r#type.as_str().into(),
                 false,
                 true,
-                Some(local_context),
-                defined,
+                Some(definitions),
                 errors,
             ) else {
                 errors.push(JsonLdSyntaxError::msg_and_code(
@@ -680,7 +799,7 @@ impl JsonLdContextProcessor {
                 ));
             }
             // 12.5)
-            definition.type_mapping = Some(r#type);
+            definition.type_mapping = Some(r#type.into());
         }
         // 13)
         if let Some(key_value) = value.get("@reverse") {
@@ -714,17 +833,16 @@ impl JsonLdContextProcessor {
             // 13.4)
             if let Some(iri) = self.expand_iri(
                 active_context,
-                key_value.clone(),
+                key_value.into(),
                 false,
                 true,
-                Some(local_context),
-                defined,
+                Some(definitions),
                 errors,
             ) {
                 if self.lenient && !has_keyword_form(&iri)
                     || !self.lenient && (iri.starts_with("_:") || Iri::parse(iri.as_ref()).is_ok())
                 {
-                    definition.iri_mapping = Some(Some(iri));
+                    definition.iri_mapping = Some(Some(iri.into()));
                 } else {
                     errors.push(JsonLdSyntaxError::msg_and_code(
                         format!("{iri} is not a valid IRI or blank node"),
@@ -735,15 +853,17 @@ impl JsonLdContextProcessor {
             } else {
                 definition.iri_mapping = Some(None);
             }
-            definition.iri_mapping = Some(self.expand_iri(
-                active_context,
-                key_value.clone(),
-                false,
-                true,
-                Some(local_context),
-                defined,
-                errors,
-            ));
+            definition.iri_mapping = Some(
+                self.expand_iri(
+                    active_context,
+                    key_value.into(),
+                    false,
+                    true,
+                    Some(definitions),
+                    errors,
+                )
+                .map(Into::into),
+            );
             // 13.5)
             if let Some(container_entry) = value.get("@container") {
                 match container_entry {
@@ -768,7 +888,7 @@ impl JsonLdContextProcessor {
             definition.reverse_property = true;
         } else if let Some(key_value) = value.get("@id").filter(|v| {
             if let JsonNode::String(v) = v {
-                *v != term
+                v != term
             } else {
                 true
             }
@@ -780,13 +900,15 @@ impl JsonLdContextProcessor {
                     definition.iri_mapping = Some(None);
                 }
                 JsonNode::String(id) => {
+                    if id == term {
+                        return;
+                    }
                     let Some(expanded) = self.expand_iri(
                         active_context,
-                        id.clone(),
+                        id.into(),
                         false,
                         true,
-                        Some(local_context),
-                        defined,
+                        Some(definitions),
                         errors,
                     ) else {
                         // 14.2.2)
@@ -801,7 +923,7 @@ impl JsonLdContextProcessor {
                         ));
                         return;
                     }
-                    definition.iri_mapping = Some(Some(expanded));
+                    definition.iri_mapping = Some(Some(expanded.into()));
                     // 14.2.4)
                     if term
                         .as_bytes()
@@ -810,15 +932,14 @@ impl JsonLdContextProcessor {
                         || term.contains('/')
                     {
                         // 14.2.4.1)
-                        defined.insert(term.clone(), true);
+                        definitions.defined.insert(term.into(), true);
                         // 14.2.4.2)
                         let expended_term = self.expand_iri(
                             active_context,
-                            term.clone(),
+                            term.into(),
                             false,
                             true,
-                            Some(local_context),
-                            defined,
+                            Some(definitions),
                             errors,
                         );
                         if expended_term.as_deref()
@@ -866,16 +987,12 @@ impl JsonLdContextProcessor {
             }
         }) {
             // 15)
-            if local_context.contains_key(prefix) {
+            if definitions.local_context.contains_key(prefix) {
                 // 15.1)
                 self.create_term_definition(
                     active_context,
-                    local_context,
-                    OxString::new_owned(prefix),
-                    defined,
-                    base_url,
-                    false,
-                    false,
+                    definitions,
+                    prefix,
                     remote_contexts,
                     errors,
                 )
@@ -883,31 +1000,29 @@ impl JsonLdContextProcessor {
             if let Some(term_definition) = active_context.term_definitions.get(prefix) {
                 // 15.2)
                 if let Some(Some(iri_mapping)) = &term_definition.iri_mapping {
-                    definition.iri_mapping = Some(Some(OxString::concat([iri_mapping, suffix])));
+                    definition.iri_mapping = Some(Some(format!("{iri_mapping}{suffix}")));
                 }
             } else {
                 // 15.3)
-                definition.iri_mapping = Some(Some(term.clone()));
+                definition.iri_mapping = Some(Some(term.into()));
             }
         } else if term.contains('/') {
             // 16)
-            match self.resolve_iri(term.clone(), base_url, JsonLdErrorCode::InvalidIriMapping) {
-                Ok(iri) => {
-                    definition.iri_mapping = Some(Some(iri.into_inner()));
-                }
+            let iri = match self.resolve_iri(term, base_url, JsonLdErrorCode::InvalidIriMapping) {
+                Ok(iri) => iri.into_inner(),
                 Err(e) => {
                     errors.push(e);
                     return;
                 }
-            }
+            };
+            definition.iri_mapping = Some(Some(iri));
         } else if term == "@type" {
             // 17)
             definition.iri_mapping = Some(Some("@type".into()));
         } else {
             // 18)
             if let Some(vocabulary_mapping) = &active_context.vocabulary_mapping {
-                definition.iri_mapping =
-                    Some(Some(OxString::concat([vocabulary_mapping, term.as_str()])));
+                definition.iri_mapping = Some(Some(format!("{vocabulary_mapping}{term}")));
             } else {
                 errors.push(JsonLdSyntaxError::msg_and_code(
                     format!("No @vocab key to build an IRI from context {term} term definition"),
@@ -933,7 +1048,7 @@ impl JsonLdContextProcessor {
                 &["@list"],
                 &["@set"],
                 &["@type"],
-                &["@type", "@set"],
+                &["@set", "@type"],
             ];
 
             // 19.1)
@@ -941,9 +1056,9 @@ impl JsonLdContextProcessor {
             for value in if let JsonNode::Array(value) = key_value {
                 if self.processing_mode == JsonLdProcessingMode::JsonLd1_0 {
                     errors.push(JsonLdSyntaxError::msg_and_code(
-                        "@container definition with multiple values is not supported in JSON-LD 1.0",
-                        JsonLdErrorCode::InvalidContainerMapping,
-                    ));
+                                    "@container definition with multiple values is not supported in JSON-LD 1.0",
+                                    JsonLdErrorCode::InvalidContainerMapping,
+                                ));
                 }
                 value.as_slice()
             } else {
@@ -987,9 +1102,9 @@ impl JsonLdContextProcessor {
                 if let Some(type_mapping) = &definition.type_mapping {
                     if !["@id", "@vocab"].contains(&type_mapping.as_str()) {
                         errors.push(JsonLdSyntaxError::msg_and_code(
-                            format!("Type mapping must be @id or @vocab, not {type_mapping} when used with @type container"),
-                            JsonLdErrorCode::InvalidTypeMapping,
-                        ));
+                                    format!("Type mapping must be @id or @vocab, not {type_mapping} when used with @type container"),
+                                    JsonLdErrorCode::InvalidTypeMapping,
+                                ));
                     }
                 } else {
                     definition.type_mapping = Some("@id".into());
@@ -1021,11 +1136,10 @@ impl JsonLdContextProcessor {
             };
             let Some(expanded_index) = self.expand_iri(
                 active_context,
-                index.clone(),
+                index.into(),
                 false,
                 true,
-                Some(local_context),
-                defined,
+                Some(definitions),
                 errors,
             ) else {
                 errors.push(JsonLdSyntaxError::msg_and_code(
@@ -1045,7 +1159,7 @@ impl JsonLdContextProcessor {
                 return;
             }
             // 20.3)
-            definition.index_mapping = Some(index.clone());
+            definition.index_mapping = Some(index.into());
         }
         // 21)
         if let Some(key_value) = value.get("@context") {
@@ -1153,7 +1267,7 @@ impl JsonLdContextProcessor {
                 ));
                 return;
             }
-            definition.nest_value = Some(value.clone());
+            definition.nest_value = Some(value.into());
         }
         // 25)
         if let Some(key_value) = value.get("@prefix") {
@@ -1224,7 +1338,7 @@ impl JsonLdContextProcessor {
             ));
         }
         // 27)
-        if !override_protected
+        if !definitions.override_protected
             && let Some(previous_definition) = previous_definition
             && previous_definition.protected
         {
@@ -1250,42 +1364,35 @@ impl JsonLdContextProcessor {
             definition = previous_definition;
         }
         // 28)
-        active_context
-            .term_definitions
-            .insert(term.clone(), definition);
-        defined.insert(term, true);
+        Arc::make_mut(&mut active_context.term_definitions).insert(term.into(), definition);
+        definitions.defined.insert(term.into(), true);
     }
 
     /// [IRI Expansion](https://www.w3.org/TR/json-ld-api/#iri-expansion)
     ///
     /// Warning: take care of synchronizing this implementation with the full one in [`JsonLdExpansionConverter`].
-    pub fn expand_iri(
+    pub fn expand_iri<'a>(
         &self,
         active_context: &mut JsonLdContext,
-        value: OxString,
+        value: Cow<'a, str>,
         document_relative: bool,
         vocab: bool,
-        local_context: Option<&HashMap<OxString, JsonNode>>,
-        defined: &mut HashMap<OxString, bool>,
+        mut definitions: Option<&mut TermDefinitions<'_>>,
         errors: &mut Vec<JsonLdSyntaxError>,
-    ) -> Option<OxString> {
+    ) -> Option<Cow<'a, str>> {
         if has_keyword_form(&value) {
             // 1)
             return is_keyword(&value).then_some(value);
         }
         // 3)
-        if let Some(local_context) = local_context
-            && local_context.contains_key(value.as_ref())
-            && defined.get(value.as_ref()) != Some(&true)
+        if let Some(definitions) = &mut definitions
+            && definitions.local_context.contains_key(value.as_ref())
+            && definitions.defined.get(value.as_ref()) != Some(&true)
         {
             self.create_term_definition(
                 active_context,
-                local_context,
-                value.clone(),
-                defined,
-                None,
-                false,
-                false,
+                definitions,
+                &value,
                 &mut Vec::new(),
                 errors,
             )
@@ -1293,11 +1400,11 @@ impl JsonLdContextProcessor {
         // 4) and 5)
         if let Some(iri_mapping) = active_context
             .term_definitions
-            .get(&value)
+            .get(value.as_ref())
             .and_then(|term| term.iri_mapping.as_ref())
             .filter(|iri_mapping| vocab || iri_mapping.as_deref().is_some_and(is_keyword))
         {
-            return iri_mapping.clone();
+            return iri_mapping.clone().map(Into::into);
         }
         // 6.1)
         if let Some((prefix, suffix)) = value.split_once(':') {
@@ -1306,18 +1413,14 @@ impl JsonLdContextProcessor {
                 return Some(value);
             }
             // 6.3)
-            if let Some(local_context) = local_context
-                && local_context.contains_key(prefix)
-                && defined.get(prefix) != Some(&true)
+            if let Some(definitions) = &mut definitions
+                && definitions.local_context.contains_key(prefix)
+                && definitions.defined.get(prefix) != Some(&true)
             {
                 self.create_term_definition(
                     active_context,
-                    local_context,
-                    OxStr::new_owned(prefix),
-                    defined,
-                    None,
-                    false,
-                    false,
+                    definitions,
+                    prefix,
                     &mut Vec::new(),
                     errors,
                 )
@@ -1327,7 +1430,7 @@ impl JsonLdContextProcessor {
                 && let Some(Some(iri_mapping)) = &term_definition.iri_mapping
                 && term_definition.prefix_flag
             {
-                return Some(OxString::concat([iri_mapping, suffix]));
+                return Some(format!("{iri_mapping}{suffix}").into());
             }
             // 6.5)
             if Iri::parse(value.as_ref()).is_ok() {
@@ -1336,35 +1439,68 @@ impl JsonLdContextProcessor {
         }
         // 7)
         if vocab && let Some(vocabulary_mapping) = &active_context.vocabulary_mapping {
-            return Some(OxString::concat([
-                vocabulary_mapping.as_str(),
-                value.as_str(),
-            ]));
+            return Some(format!("{vocabulary_mapping}{value}").into());
         }
         // 8)
-        if document_relative
-            && let Some(base_iri) = &active_context.base_iri
-            && let Ok(result) = self.resolve_iri(
-                value.clone(),
-                Some(base_iri),
-                JsonLdErrorCode::InvalidBaseIri,
-            )
-        {
-            return Some(result.into_inner());
+        if document_relative {
+            self.base_iri_uses.fetch_add(1, Ordering::Relaxed);
+            if let Some(base_iri) = &active_context.base_iri
+                && let Ok(result) =
+                    self.resolve_iri(&value, Some(base_iri), JsonLdErrorCode::InvalidBaseIri)
+            {
+                return Some(result.into_inner().into());
+            }
         }
 
         Some(value)
     }
 
+    // oxiri 0.3: resolution takes an IriRef and absolute IRIs are not resolved
+    // (mirrors upstream `resolve_iri` after d14ac0b5c and 79554fa05, on 0.5's String types)
+    fn resolve_iri(
+        &self,
+        iri: &str,
+        base_iri: Option<&Iri<String>>,
+        error_code: JsonLdErrorCode,
+    ) -> Result<Iri<String>, JsonLdSyntaxError> {
+        Ok(if self.lenient {
+            let iri = IriRef::parse_unchecked(iri);
+            if iri.is_absolute() {
+                Iri::parse_unchecked(iri.into_inner().to_owned())
+            } else if let Some(base_iri) = base_iri {
+                base_iri.resolve_unchecked(&iri)
+            } else {
+                // hack to not fail
+                Iri::parse_unchecked(iri.into_inner().to_owned())
+            }
+        } else {
+            let iri = IriRef::parse(iri).map_err(|e| {
+                JsonLdSyntaxError::msg_and_code(format!("Invalid URL '{iri}': {e}"), error_code)
+            })?;
+            if iri.is_absolute() {
+                Iri::parse_unchecked(iri.into_inner().to_owned())
+            } else if let Some(base_iri) = base_iri {
+                base_iri.resolve(&iri).map_err(|e| {
+                    JsonLdSyntaxError::msg_and_code(format!("Invalid URL '{iri}': {e}"), error_code)
+                })?
+            } else {
+                return Err(JsonLdSyntaxError::msg_and_code(
+                    format!("No base found to resolve relative URL '{iri}'"),
+                    error_code,
+                ));
+            }
+        })
+    }
+
     fn load_remote_context(
         &self,
-        url: OxString,
-    ) -> Result<(Option<Iri<OxString>>, JsonNode), JsonLdSyntaxError> {
-        #[expect(clippy::unwrap_in_result)]
-        let mut remote_context_cache = self.remote_context_cache.lock().unwrap();
-        if let Some(loaded_context) = remote_context_cache.get(&url) {
+        url: &str,
+        errors: &mut Vec<JsonLdSyntaxError>,
+    ) -> Result<LoadedContext, JsonLdSyntaxError> {
+        if let Some(loaded_context) = self.context_cache.loaded(url, self) {
             // 5.2.4)
-            return Ok(loaded_context.clone());
+            self.work.spend(loaded_context.length / 256, errors);
+            return Ok(loaded_context);
         }
 
         // 5.2.5)
@@ -1375,7 +1511,7 @@ impl JsonLdContextProcessor {
             ));
         };
         let context_document = match load_document_callback(
-            &url,
+            url,
             &JsonLdLoadDocumentOptions {
                 request_profile: JsonLdProfile::Context.into(),
             },
@@ -1388,74 +1524,47 @@ impl JsonLdContextProcessor {
                 ));
             }
         };
-        let events = SliceJsonParser::new(&context_document.document);
-        let parsed_document = json_node_from_events(events).map_err(|e| {
-            JsonLdSyntaxError::msg_and_code(
-                format!("Failed to parse remote context {url}: {e}"),
-                JsonLdErrorCode::LoadingRemoteContextFailed,
-            )
-        })?;
-        let JsonNode::Object(mut parsed_document) = parsed_document else {
+        let parsed_document = match json_slice_to_node(&context_document.document, self.max_nesting)
+        {
+            Ok(d) => d,
+            Err(e) => {
+                return Err(JsonLdSyntaxError::msg_and_code(
+                    format!("Failed to parse remote context {url}: {e}"),
+                    JsonLdErrorCode::LoadingRemoteContextFailed,
+                ));
+            }
+        };
+        let JsonNode::Object(parsed_document) = parsed_document else {
             return Err(JsonLdSyntaxError::msg_and_code(
                 format!("Remote context {url} must be a map"),
                 JsonLdErrorCode::InvalidRemoteContext,
             ));
         };
-        let Some(loaded_context) = parsed_document.remove("@context") else {
+        let Some(loaded_context) = parsed_document
+            .into_iter()
+            .find_map(|(k, v)| (k == "@context").then_some(v))
+        else {
             return Err(JsonLdSyntaxError::msg_and_code(
                 format!("Remote context {url} must be contain a @context key"),
                 JsonLdErrorCode::InvalidRemoteContext,
             ));
         };
-        let document_url = Iri::parse(context_document.document_url.into()).ok();
-        remote_context_cache.insert(url, (document_url.clone(), loaded_context.clone()));
-        Ok((document_url, loaded_context))
+        let loaded_context = LoadedContext {
+            base: Iri::parse(context_document.document_url).ok(),
+            content: loaded_context,
+            length: context_document.document.len(),
+        };
+        self.work.spend(loaded_context.length / 256, errors);
+        self.context_cache.insert_loaded(url, &loaded_context, self);
+        Ok(loaded_context)
     }
+}
 
-    fn resolve_iri<'a>(
-        &self,
-        iri: OxStr<'a>,
-        base_iri: Option<&Iri<OxString>>,
-        error_code: JsonLdErrorCode,
-    ) -> Result<Iri<OxStr<'a>>, JsonLdSyntaxError> {
-        Ok(if self.lenient {
-            let iri = IriRef::parse_unchecked(iri);
-            if let Ok(iri) = iri.clone().try_into() {
-                iri // already absolute
-            } else if let Some(base_iri) = base_iri {
-                let iri = base_iri.resolve_unchecked(&iri);
-                Iri::parse_unchecked(iri.into_inner().into())
-            } else {
-                // hack to not fail
-                Iri::parse_unchecked(iri.into_inner())
-            }
-        } else {
-            let iri = IriRef::parse(iri.clone()).map_err(|e| {
-                JsonLdSyntaxError::msg_and_code(format!("Invalid URL '{iri}': {e}"), error_code)
-            })?;
-            if let Ok(iri) = iri.clone().try_into() {
-                iri
-            } else if let Some(base_iri) = base_iri {
-                Iri::parse_unchecked(
-                    base_iri
-                        .resolve(&iri)
-                        .map_err(|e| {
-                            JsonLdSyntaxError::msg_and_code(
-                                format!("Invalid URL '{iri}': {e}"),
-                                error_code,
-                            )
-                        })?
-                        .into_inner()
-                        .into(),
-                )
-            } else {
-                return Err(JsonLdSyntaxError::msg_and_code(
-                    format!("No base found to resolve relative URL '{iri}'"),
-                    error_code,
-                ));
-            }
-        })
-    }
+/// Whether the value is an IRI or the name of a blank node, and not a relative IRI
+fn has_scheme(value: &str) -> bool {
+    value
+        .split_once(':')
+        .is_some_and(|(scheme, _)| !scheme.contains(['/', '?', '#']))
 }
 
 pub fn has_keyword_form(value: &str) -> bool {
@@ -1493,65 +1602,87 @@ pub fn is_keyword(value: &str) -> bool {
     )
 }
 
+pub fn json_slice_to_node(data: &[u8], max_nesting: usize) -> Result<JsonNode, JsonLdSyntaxError> {
+    let parser = SliceJsonParser::new(data);
+    let mut nesting = JsonNesting::new(max_nesting);
+    json_node_from_events(parser.map(|event| {
+        let event = event?;
+        nesting.check(&event)?;
+        Ok(event)
+    }))
+}
+
 enum BuildingObjectOrArrayNode {
-    Object {
-        entries: HashMap<OxString, JsonNode>,
-        pending_key: Option<OxString>,
-    },
+    Object(HashMap<String, JsonNode>),
+    ObjectWithPendingKey(HashMap<String, JsonNode>, String),
     Array(Vec<JsonNode>),
 }
 
 pub fn json_node_from_events<'a>(
-    events: impl IntoIterator<Item = Result<JsonEvent<'a>, JsonSyntaxError>>,
-) -> Result<JsonNode, JsonSyntaxError> {
+    events: impl IntoIterator<Item = Result<JsonEvent<'a>, JsonLdSyntaxError>>,
+) -> Result<JsonNode, JsonLdSyntaxError> {
     let mut stack = Vec::new();
     for event in events {
-        let node = match event? {
-            JsonEvent::String(value) => JsonNode::String(OxStr::from(value).into_owned()),
-            JsonEvent::Number(value) => JsonNode::Number(OxStr::from(value).into_owned()),
-            JsonEvent::Boolean(value) => JsonNode::Boolean(value),
-            JsonEvent::Null => JsonNode::Null,
-            JsonEvent::EndArray | JsonEvent::EndObject => match stack.pop() {
-                Some(BuildingObjectOrArrayNode::Object {
-                    entries,
-                    pending_key: None,
-                }) => JsonNode::Object(entries),
-                Some(BuildingObjectOrArrayNode::Array(array)) => JsonNode::Array(array),
-                _ => unreachable!(),
-            },
+        if let Some(result) = match event? {
+            JsonEvent::String(value) => {
+                after_to_node_event(&mut stack, JsonNode::String(value.into()))
+            }
+            JsonEvent::Number(value) => {
+                after_to_node_event(&mut stack, JsonNode::Number(value.into()))
+            }
+            JsonEvent::Boolean(value) => after_to_node_event(&mut stack, JsonNode::Boolean(value)),
+            JsonEvent::Null => after_to_node_event(&mut stack, JsonNode::Null),
+            JsonEvent::EndArray | JsonEvent::EndObject => {
+                let value = match stack.pop() {
+                    Some(BuildingObjectOrArrayNode::Object(object)) => JsonNode::Object(object),
+                    Some(BuildingObjectOrArrayNode::Array(array)) => JsonNode::Array(array),
+                    _ => unreachable!(),
+                };
+                after_to_node_event(&mut stack, value)
+            }
             JsonEvent::StartArray => {
                 stack.push(BuildingObjectOrArrayNode::Array(Vec::new()));
-                continue;
+                None
             }
             JsonEvent::StartObject => {
-                stack.push(BuildingObjectOrArrayNode::Object {
-                    entries: HashMap::new(),
-                    pending_key: None,
-                });
-                continue;
+                stack.push(BuildingObjectOrArrayNode::Object(HashMap::new()));
+                None
             }
             JsonEvent::ObjectKey(key) => {
-                let Some(BuildingObjectOrArrayNode::Object { pending_key, .. }) = stack.last_mut()
-                else {
-                    unreachable!();
-                };
-                *pending_key = Some(OxStr::from(key).into_owned());
-                continue;
+                if let Some(BuildingObjectOrArrayNode::Object(object)) = stack.pop() {
+                    stack.push(BuildingObjectOrArrayNode::ObjectWithPendingKey(
+                        object,
+                        key.into(),
+                    ));
+                }
+                None
             }
-        };
-        match stack.last_mut() {
-            Some(BuildingObjectOrArrayNode::Object {
-                entries,
-                pending_key,
-            }) => {
-                let Some(key) = pending_key.take() else {
-                    unreachable!();
-                };
-                entries.insert(key, node);
-            }
-            Some(BuildingObjectOrArrayNode::Array(array)) => array.push(node),
-            None => return Ok(node),
+        } {
+            return Ok(result);
         }
     }
-    unreachable!("The JSON emitted by the parser must be valid")
+    unreachable!("The JSON emitted by the parser mut be valid")
+}
+
+fn after_to_node_event(
+    stack: &mut Vec<BuildingObjectOrArrayNode>,
+    new_value: JsonNode,
+) -> Option<JsonNode> {
+    match stack.pop() {
+        Some(BuildingObjectOrArrayNode::ObjectWithPendingKey(mut object, key)) => {
+            object.insert(key, new_value);
+            stack.push(BuildingObjectOrArrayNode::Object(object));
+            None
+        }
+        Some(BuildingObjectOrArrayNode::Object(object)) => {
+            stack.push(BuildingObjectOrArrayNode::Object(object));
+            None
+        }
+        Some(BuildingObjectOrArrayNode::Array(mut array)) => {
+            array.push(new_value);
+            stack.push(BuildingObjectOrArrayNode::Array(array));
+            None
+        }
+        None => Some(new_value),
+    }
 }
