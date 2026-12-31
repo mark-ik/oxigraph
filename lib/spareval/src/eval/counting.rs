@@ -264,13 +264,11 @@ impl<T: Clone> CountedGroups<T> {
         };
         let counts = self.pattern.count_by(place, from, dataset)?;
         let aggregates = Rc::clone(&self.aggregates);
-        let capacity = from.capacity();
-        let graph_name = from.graph_name.clone();
+        let from = from.clone();
         let dataset = Rc::clone(dataset);
         Some(Box::new(counts.map(move |count| {
             let (term, count) = count?;
-            let mut result = InternalTuple::with_capacity(capacity);
-            result.graph_name.clone_from(&graph_name);
+            let mut result = from.clone();
             result.set(key, term);
             for (variable, _) in &*aggregates {
                 set_count(&mut result, *variable, count, &dataset)?;
@@ -287,8 +285,7 @@ impl<T: Clone> CountedGroups<T> {
     where
         T: 'a,
     {
-        let mut result = InternalTuple::with_capacity(from.capacity());
-        result.graph_name.clone_from(&from.graph_name);
+        let mut result = from.clone();
         for (variable, counted) in &*self.aggregates {
             let count = match counted {
                 Counted::Quads => self.pattern.count(from, dataset),

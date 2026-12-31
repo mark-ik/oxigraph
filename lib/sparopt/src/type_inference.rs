@@ -110,19 +110,13 @@ pub fn infer_query_expression_types(
             variables,
             aggregates,
         } => {
-            let types = infer_query_expression_types(inner, types);
-            VariableTypes {
-                inner: infer_query_expression_types(inner, types)
-                    .inner
-                    .into_iter()
-                    .filter(|(v, _)| variables.contains(v))
-                    .chain(
-                        aggregates
-                            .iter()
-                            .map(|(v, _)| (v.clone(), VariableType::ANY)),
-                    ) // TODO: guess from aggregate
-                    .collect(),
+            let mut group =
+                infer_query_expression_types(inner, types.clone()).restricted_to(variables);
+            for (v, _) in aggregates {
+                group.inner.insert(v.clone(), VariableType::ANY);
             }
+            types.intersect_with(group);
+            types
         }
         QueryExpression::Values {
             variables,
@@ -151,14 +145,14 @@ pub fn infer_query_expression_types(
             inner,
             silent,
         } => {
-            let parent_types = silent.then(|| types.clone());
-            let mut types = infer_query_expression_types(inner, types);
-            if let Some(parent_types) = parent_types {
-                // On failure, single empty solution
-                types.union_with(parent_types);
+            // The endpoint receives the query, not the caller's input bindings.
+            let mut remote = infer_query_expression_types(inner, VariableTypes::default());
+            if *silent {
+                remote.union_with(VariableTypes::default());
             } else if let NamedNodePattern::Variable(v) = name {
-                types.intersect_variable_with(v.clone(), VariableType::NAMED_NODE)
+                remote.intersect_variable_with(v.clone(), VariableType::NAMED_NODE);
             }
+            types.intersect_with(remote);
             types
         }
     }

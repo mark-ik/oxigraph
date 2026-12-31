@@ -417,10 +417,6 @@ impl<T> InternalTuple<T> {
         &self.inner
     }
 
-    pub fn capacity(&self) -> usize {
-        self.inner.capacity()
-    }
-
     pub fn contains(&self, index: usize) -> bool {
         self.inner.get(index).is_some_and(Option::is_some)
     }
@@ -2054,15 +2050,13 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             if let Some(counted) = counts.as_ref().and_then(|c| c.evaluate(&from, &dataset)) {
                 return counted;
             }
-            let tuple_size = from.capacity();
-            let graph_name = from.graph_name.clone();
             let key_variables = Rc::clone(&key_variables);
             let mut groups = RowSet::new(&dataset.limits);
             let mut accumulators = accumulator_builders
                 .iter()
                 .map(|make| make(&dataset.limits))
                 .collect::<Vec<_>>();
-            let mut solutions = child(from);
+            let mut solutions = child(from.clone());
             let result = (|| {
                 if key_variables.is_empty() {
                     groups.insert(0, &[])?;
@@ -2100,8 +2094,8 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             let dataset = Rc::clone(&dataset);
             Box::new((0..groups.len()).map(move |group| {
                 dataset.limits.ensure_alive()?;
-                let mut result = InternalTuple::with_capacity(tuple_size);
-                result.graph_name.clone_from(&graph_name);
+                // Keep bindings supplied by the enclosing loop, including the active graph.
+                let mut result = from.clone();
                 for (variable, value) in key_variables.iter().zip(groups.get(group)) {
                     if let Some(value) = value {
                         result.set(*variable, value.clone());
@@ -2143,7 +2137,8 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             ) {
                 Ok(result) => Box::new(result.filter_map(move |binding| {
                     binding
-                        .map(|binding| binding.combine_with(&from))
+                        // Keep the local graph, not the graph of a remote binding.
+                        .map(|binding| from.combine_with(&binding))
                         .transpose()
                 })),
                 Err(e) => {
