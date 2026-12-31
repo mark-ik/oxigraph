@@ -141,3 +141,20 @@ impl fmt::Display for Token<'_> {
         }
     }
 }
+
+/// Finds SPARQL variables and keywords before prefix resolution.
+///
+/// Returns their byte ranges and exact spelling, including the variable sigil.
+/// Skips comments, literals, IRIs and prefixed names. This does not validate
+/// the query or resolve a template's placeholders.
+pub fn variable_and_keyword_tokens(
+    text: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    Token::lexer(text).spanned().filter_map(|(token, span)| {
+        if let Ok(Token::Var(value) | Token::Keyword(value)) = token {
+            Some((span, value))
+        } else {
+            None
+        }
+    })
+}

@@ -31,3 +31,24 @@ fn query_and_update_retain_both_columns() {
         }
     }
 }
+
+#[test]
+fn template_variables_and_keywords_have_exact_byte_ranges() {
+    let text = concat!(
+        "ASK { ?\u{e4}",
+        r#" ?PATH $value . # ?skip
+        :SERVICE <urn:$PATH> "SERVICE" . SeRvIcE ?url { $this $PATH ?v } }"#
+    );
+    let tokens: Vec<_> = spargebra::variable_and_keyword_tokens(text)
+        .map(|(range, token)| {
+            assert_eq!(&text[range], token);
+            token
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        [
+            "ASK", "?\u{e4}", "?PATH", "$value", "SeRvIcE", "?url", "$this", "$PATH", "?v"
+        ]
+    );
+}

@@ -19,6 +19,7 @@ pub mod vocab;
 use crate::algebra_builder::AlgebraBuilder;
 pub use crate::error::{SparqlSyntaxError, TextPosition};
 use crate::lexer::lex_sparql;
+pub use crate::lexer::variable_and_keyword_tokens;
 use crate::parser::{parse_sparql_query, parse_sparql_update};
 use oxiri::{Iri, IriParseError};
 use oxrdf::NamedNode;
