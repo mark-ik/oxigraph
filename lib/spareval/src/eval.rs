@@ -1,3 +1,5 @@
+mod counting;
+
 use crate::aggregate::{self, Accumulator, AggregateBuilder};
 #[cfg(feature = "sparql-12")]
 use crate::dataset::ExpressionTriple;
@@ -142,6 +144,87 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
                 cancellation_token.ensure_alive()?;
                 r.map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))
             })
+    }
+
+    /// Counts what `internal_quads_for_pattern` returns, or returns `None` if the dataset can't do it faster
+    fn count_internal_quads(
+        &self,
+        subject: Option<&D::InternalTerm>,
+        predicate: Option<&D::InternalTerm>,
+        object: Option<&D::InternalTerm>,
+        graph_name: Option<Option<&D::InternalTerm>>,
+    ) -> Option<Result<u64, QueryEvaluationError>> {
+        let graph_name = self.graph_to_count(graph_name)?;
+        if let Err(error) = self.limits.ensure_alive() {
+            return Some(Err(error));
+        }
+        let count = (self.dataset).count_internal_quads(subject, predicate, object, graph_name)?;
+        Some(
+            count
+                .map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))
+                .and_then(|n| {
+                    self.limits.ensure_alive()?;
+                    Ok(n)
+                }),
+        )
+    }
+
+    /// Counts what `internal_quads_for_pattern` returns for each term in a place,
+    /// or returns `None` if the dataset can't do it faster
+    fn count_internal_quads_by(
+        &self,
+        subject: Option<&D::InternalTerm>,
+        predicate: Option<&D::InternalTerm>,
+        object: Option<&D::InternalTerm>,
+        graph_name: Option<Option<&D::InternalTerm>>,
+        place: crate::dataset::QuadPlace,
+    ) -> Option<counting::Counts<'a, D::InternalTerm>> {
+        let graph_name = self.graph_to_count(graph_name)?;
+        if let Err(error) = self.limits.ensure_alive() {
+            return Some(Box::new(once(Err(error))));
+        }
+        let mut counts = self
+            .dataset
+            .count_internal_quads_by(subject, predicate, object, graph_name, place)?;
+        let limits = self.limits.clone();
+        let mut finished = false;
+        Some(Box::new(from_fn(move || {
+            if finished {
+                return None;
+            }
+            if let Err(error) = limits.ensure_alive() {
+                finished = true;
+                return Some(Err(error));
+            }
+            let next = counts.next();
+            // The index may stop at cancellation without returning a final item.
+            if let Err(error) = limits.ensure_alive() {
+                finished = true;
+                return Some(Err(error));
+            }
+            finished = next.is_none();
+            next.map(|row| row.map_err(|e| QueryEvaluationError::Dataset(Box::new(e))))
+        })))
+    }
+
+    /// The graph read by a pattern, with Some(None) for all named graphs,
+    /// or `None` if the dataset of the query makes it something else
+    #[expect(clippy::option_option)]
+    fn graph_to_count<'b>(
+        &'b self,
+        graph_name: Option<Option<&'b D::InternalTerm>>,
+    ) -> Option<Option<Option<&'b D::InternalTerm>>> {
+        let named = self.specification.named.as_ref();
+        match graph_name {
+            Some(Some(name)) => named
+                .is_none_or(|names| names.contains(name))
+                .then_some(graph_name),
+            Some(None) => match self.specification.default.as_deref()? {
+                [name] => Some(Some(name.as_ref())),
+                _ => None,
+            },
+            None => named.is_none().then_some(None),
+        }
     }
 
     fn internal_quads_for_pattern(
@@ -1696,6 +1779,28 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         let (child, child_stats) = self.query_expression_evaluator(inner, encoded_variables);
         stat_children.push(child_stats);
         let child = child?;
+        let sort = self.sort_evaluator(expression, encoded_variables, stat_children)?;
+        Ok(Rc::new(move |from| {
+            let graph_name = from.graph_name.clone();
+            let needed = needed.filter(|_| from.values().is_empty());
+            sort(graph_name, needed, child(from))
+        }))
+    }
+
+    fn sort_evaluator(
+        &self,
+        expression: &[OrderExpression],
+        encoded_variables: &mut Vec<Variable>,
+        stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
+    ) -> Result<
+        impl Fn(
+            Option<D::InternalTerm>,
+            Option<usize>,
+            InternalTuplesIterator<'a, D::InternalTerm>,
+        ) -> InternalTuplesIterator<'a, D::InternalTerm>
+        + use<'a, D>,
+        QueryEvaluationError,
+    > {
         let (expressions, is_asc) = expression
             .iter()
             .map(|comp| {
@@ -1712,43 +1817,45 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             })
             .collect::<Result<(Vec<_>, Vec<_>), QueryEvaluationError>>()?;
         let limits = self.dataset.limits.clone();
-        Ok(Rc::new(move |from| {
-            let graph_name = from.graph_name.clone();
-            let needed = needed.filter(|_| from.values().is_empty());
-            let mut sorter = Sorter::new(needed, &limits);
-            let mut solutions = child(from);
-            let result = solutions.try_for_each(|tuple| {
-                let tuple = tuple?;
-                // A sort expression may itself establish the solution's labels.
-                let terms = expressions
-                    .iter()
-                    .map(|expr| expr(&tuple))
-                    .collect::<Result<Vec<_>, _>>()?;
-                sorter.push(&tuple.inner, tuple.blank_nodes, |key| {
-                    for (asc, term) in is_asc.iter().zip(&terms) {
-                        let start = key.len();
-                        write_sort_key(term.as_ref(), key);
-                        if !asc {
-                            for byte in &mut key[start..] {
-                                *byte = !*byte;
+        Ok(
+            move |graph_name: Option<D::InternalTerm>,
+                  needed,
+                  mut solutions: InternalTuplesIterator<'a, D::InternalTerm>|
+                  -> InternalTuplesIterator<'a, D::InternalTerm> {
+                let mut sorter = Sorter::new(needed, &limits);
+                let result = solutions.try_for_each(|tuple| {
+                    let tuple = tuple?;
+                    // A sort expression may itself establish the solution's labels.
+                    let terms = expressions
+                        .iter()
+                        .map(|expr| expr(&tuple))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    sorter.push(&tuple.inner, tuple.blank_nodes, |key| {
+                        for (asc, term) in is_asc.iter().zip(&terms) {
+                            let start = key.len();
+                            write_sort_key(term.as_ref(), key);
+                            if !asc {
+                                for byte in &mut key[start..] {
+                                    *byte = !*byte;
+                                }
                             }
                         }
-                    }
-                    Ok(())
-                })
-            });
-            if let Err(error) = result {
-                return error_before_drop(error, (sorter, solutions));
-            }
-            Box::new(sorter.finish().map(move |row| {
-                let (inner, blank_nodes) = row?;
-                Ok(InternalTuple {
-                    inner,
-                    blank_nodes,
-                    graph_name: graph_name.clone(),
-                })
-            }))
-        }))
+                        Ok(())
+                    })
+                });
+                if let Err(error) = result {
+                    return error_before_drop(error, (sorter, solutions));
+                }
+                Box::new(sorter.finish().map(move |row| {
+                    let (inner, blank_nodes) = row?;
+                    Ok(InternalTuple {
+                        inner,
+                        blank_nodes,
+                        graph_name: graph_name.clone(),
+                    })
+                }))
+            },
+        )
     }
 
     fn distinct_evaluator(
@@ -1760,9 +1867,22 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         let (child, child_stats) = self.query_expression_evaluator(inner, encoded_variables);
         stat_children.push(child_stats);
         let child = child?;
-        let limits = self.dataset.limits.clone();
+        let dataset = Rc::clone(&self.dataset);
+        let order = counting::order(inner, &self.custom_functions);
+        let terms =
+            counting::DifferentTerms::new(inner, order.is_some(), encoded_variables, &dataset)?;
+        let sort = order
+            .map(|order| self.sort_evaluator(order, encoded_variables, stat_children))
+            .transpose()?;
         Ok(Rc::new(move |from| {
-            let mut seen = RowSet::new(&limits);
+            if let Some(terms) = terms.as_ref().and_then(|t| t.evaluate(&from, &dataset)) {
+                return if let Some(sort) = &sort {
+                    sort(from.graph_name, None, terms)
+                } else {
+                    terms
+                };
+            }
+            let mut seen = RowSet::new(&dataset.limits);
             Box::new(child(from).filter_map(move |tuple| {
                 let tuple = match tuple {
                     Ok(tuple) => tuple,
@@ -1914,7 +2034,19 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             .map(|(variable, _)| encode_variable(encoded_variables, variable))
             .collect::<Vec<_>>();
         let dataset = Rc::clone(&self.dataset);
+        let has_custom_aggregate = aggregates.iter().any(|(_, aggregate)| {
+            matches!(aggregate, AggregateExpression::FunctionCall { name, .. }
+                if self.custom_aggregate_functions.contains_key(name))
+        });
+        let counts = if has_custom_aggregate {
+            None
+        } else {
+            counting::CountedGroups::new(inner, variables, aggregates, encoded_variables, &dataset)?
+        };
         Ok(Rc::new(move |from| {
+            if let Some(counted) = counts.as_ref().and_then(|c| c.evaluate(&from, &dataset)) {
+                return counted;
+            }
             let tuple_size = from.capacity();
             let graph_name = from.graph_name.clone();
             let key_variables = Rc::clone(&key_variables);

@@ -118,6 +118,36 @@ pub trait QueryableDataset<'a>: Sized + 'a {
     /// Builds a [`Term`] from an internal term
     fn externalize_term(&self, term: Self::InternalTerm) -> Result<Term, Self::Error>;
 
+    /// Exact counts only. Here and in count_internal_quads_by, None for
+    /// graph_name means all named graphs, Some(None) the default graph.
+    /// Return None when the pattern cannot be counted without a scan.
+    fn count_internal_quads(
+        &self,
+        subject: Option<&Self::InternalTerm>,
+        predicate: Option<&Self::InternalTerm>,
+        object: Option<&Self::InternalTerm>,
+        graph_name: Option<Option<&Self::InternalTerm>>,
+    ) -> Option<Result<u64, Self::Error>> {
+        let _: (_, _, _, _) = (subject, predicate, object, graph_name);
+        None
+    }
+
+    /// Returns the different terms that the quads of a pattern have in one place, each once and with the number of these quads.
+    ///
+    /// The place is not one that the pattern sets. `None` if there is no faster way than to go through the quads.
+    fn count_internal_quads_by(
+        &self,
+        subject: Option<&Self::InternalTerm>,
+        predicate: Option<&Self::InternalTerm>,
+        object: Option<&Self::InternalTerm>,
+        graph_name: Option<Option<&Self::InternalTerm>>,
+        place: QuadPlace,
+    ) -> Option<impl Iterator<Item = Result<(Self::InternalTerm, u64), Self::Error>> + use<'a, Self>>
+    {
+        let _: (_, _, _, _, _) = (subject, predicate, object, graph_name, place);
+        None::<std::iter::Empty<_>>
+    }
+
     /// Installs the current evaluation's token before reading the dataset.
     fn set_cancellation_token(&mut self, _token: crate::CancellationToken) {}
 
@@ -851,4 +881,13 @@ impl From<NamedOrBlankNode> for ExpressionTerm {
             NamedOrBlankNode::BlankNode(s) => Self::BlankNode(s),
         }
     }
+}
+
+/// One of the places of a quad
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum QuadPlace {
+    Subject,
+    Predicate,
+    Object,
+    GraphName,
 }
