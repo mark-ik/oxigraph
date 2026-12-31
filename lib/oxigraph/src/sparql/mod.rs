@@ -19,8 +19,8 @@ pub use crate::sparql::update::{BoundPreparedSparqlUpdate, PreparedSparqlUpdate}
 use crate::store::{Store, Transaction};
 pub use spareval::{
     AggregateFunctionAccumulator, CancellationToken, DefaultServiceHandler, ExpressionTerm,
-    QueryDatasetSpecification, QueryEvaluationError, QueryExplanation, QueryResults, QuerySolution,
-    QuerySolutionIter, QueryTripleIter, ServiceHandler,
+    FunctionContext, QueryDatasetSpecification, QueryEvaluationError, QueryExplanation,
+    QueryResults, QuerySolution, QuerySolutionIter, QueryTripleIter, ServiceHandler,
 };
 use spareval::{QueryEvaluator, QueryableDataset};
 use spargebra::SparqlParser;
@@ -221,6 +221,30 @@ impl SparqlEvaluator {
         evaluator: impl Fn(&[ExpressionTerm]) -> Option<ExpressionTerm> + Send + Sync + 'static,
     ) -> Self {
         self.inner = self.inner.with_custom_function(name, evaluator);
+        self
+    }
+
+    /// Registers a graph-aware function. See [QueryEvaluator::with_contextual_function].
+    #[inline]
+    pub fn with_contextual_function(
+        mut self,
+        name: NamedNode,
+        evaluator: impl Fn(
+            &FunctionContext,
+            &[Option<ExpressionTerm>],
+        ) -> Result<Option<ExpressionTerm>, QueryEvaluationError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.inner = self.inner.with_contextual_function(name, evaluator);
+        self
+    }
+
+    /// Uses the given instant for NOW() across executions.
+    #[inline]
+    pub fn with_now(mut self, now: oxsdatatypes::DateTime) -> Self {
+        self.inner = self.inner.with_now(now);
         self
     }
 

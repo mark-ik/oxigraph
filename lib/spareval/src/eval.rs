@@ -11,14 +11,15 @@ use crate::expression::{
 use crate::model::{QuerySolutionIter, QueryTripleIter};
 use crate::service::ServiceHandlerRegistry;
 use crate::{
-    AggregateFunctionAccumulator, CustomAggregateFunctionRegistry, QueryDatasetSpecification,
+    AggregateFunctionAccumulator, CustomAggregateFunctionRegistry, FunctionContext,
+    QueryDatasetSpecification,
 };
 use json_event_parser::{JsonEvent, WriterJsonSerializer};
 use oxiri::Iri;
-use oxrdf::vocab::{rdf, xsd};
 #[cfg(feature = "sparql-12")]
-use oxrdf::{BaseDirection, NamedOrBlankNode};
-use oxrdf::{BlankNode, GraphName, Literal, NamedNode, Term, Triple, Variable};
+use oxrdf::BaseDirection;
+use oxrdf::vocab::{rdf, xsd};
+use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Term, Triple, Variable};
 use oxsdatatypes::{DateTime, DayTimeDuration, Decimal, Double, Float, Integer};
 #[cfg(feature = "sep-0002")]
 use oxsdatatypes::{Duration, YearMonthDuration};
@@ -414,6 +415,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
     pub fn new(
         dataset: D,
         base_iri: Option<Iri<OxString>>,
+        now: DateTime,
         service_handler: Rc<ServiceHandlerRegistry>,
         custom_functions: Rc<CustomFunctionRegistry>,
         custom_aggregate_functions: Rc<CustomAggregateFunctionRegistry>,
@@ -425,7 +427,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         Ok(Self {
             dataset: Rc::new(EvalDataset::new(dataset, dataset_spec, cancellation_token)?),
             base_iri,
-            now: DateTime::now(),
+            now,
             service_handler,
             custom_functions,
             custom_aggregate_functions,
@@ -1655,6 +1657,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         let dataset = Rc::clone(&self.dataset);
         Ok(Rc::new(move |from| {
             let tuple_size = from.capacity();
+            let graph_name = from.graph_name.clone();
             let key_variables = Rc::clone(&key_variables);
             let mut accumulators_for_group = FxHashMap::<
                 Vec<Option<D::InternalTerm>>,
@@ -1694,6 +1697,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     .into_iter()
                     .map(move |(key, accumulators)| {
                         let mut result = InternalTuple::with_capacity(tuple_size);
+                        result.graph_name.clone_from(&graph_name);
                         for (variable, value) in key_variables.iter().zip(key) {
                             if let Some(value) = value {
                                 result.set(*variable, value);
@@ -2131,6 +2135,28 @@ impl<'a, D: QueryableDataset<'a>> ExpressionEvaluatorContext<'a>
     fn build_externalize_term(&mut self) -> impl Fn(Self::Term) -> Result<Term, Self::Error> + 'a {
         let dataset = Rc::clone(&self.evaluator.dataset);
         move |t| dataset.externalize_term(t)
+    }
+
+    fn build_function_context(
+        &mut self,
+    ) -> impl Fn(&Self::Tuple) -> Result<FunctionContext, Self::Error> + 'a {
+        let dataset = Rc::clone(&self.evaluator.dataset);
+        let now = self.evaluator.now;
+        move |tuple| {
+            dataset.cancellation_token.ensure_alive()?;
+            let active_graph = if let Some(name) = &tuple.graph_name {
+                NamedOrBlankNode::try_from(dataset.externalize_term(name.clone())?)
+                    .map_err(|error| QueryEvaluationError::Dataset(Box::new(error)))?
+                    .into()
+            } else {
+                GraphName::DefaultGraph
+            };
+            Ok(FunctionContext {
+                active_graph,
+                now,
+                cancellation_token: dataset.cancellation_token.clone(),
+            })
+        }
     }
 
     fn now(&mut self) -> DateTime {
@@ -4295,7 +4321,7 @@ impl CancellationToken {
         self.value.load(atomic::Ordering::Relaxed)
     }
 
-    fn ensure_alive(&self) -> Result<(), QueryEvaluationError> {
+    pub(crate) fn ensure_alive(&self) -> Result<(), QueryEvaluationError> {
         (!self.is_cancelled()).ok_or(QueryEvaluationError::Cancelled)
     }
 }

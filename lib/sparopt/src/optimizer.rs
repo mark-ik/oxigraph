@@ -21,7 +21,7 @@ pub struct Optimizer;
 
 impl Optimizer {
     pub fn optimize_query_expression(query_expression: QueryExpression) -> QueryExpression {
-        Self::optimize(query_expression, &NoStatistics)
+        Self::optimize_query_expression_with(query_expression, &NoStatistics)
     }
 
     /// Optimizes the query expression, using the statistics of the queried dataset to estimate cardinalities.
@@ -29,22 +29,28 @@ impl Optimizer {
         query_expression: QueryExpression,
         statistics: &(impl Statistics + ?Sized),
     ) -> QueryExpression {
-        Self::optimize(query_expression, statistics)
+        Self::optimize_with_graph_functions(query_expression, statistics, &|_| false)
     }
 
-    fn optimize(
+    /// Optimizes with knowledge of callbacks that depend on the active graph.
+    /// Only those calls (including nested occurrences) need to stay on their
+    /// original side of a GRAPH boundary.
+    pub fn optimize_with_graph_functions(
         query_expression: QueryExpression,
         statistics: &(impl Statistics + ?Sized),
+        observes_graph: &dyn Fn(&NamedNode) -> bool,
     ) -> QueryExpression {
+        let rewriter = GraphRewriter { observes_graph };
         let input_types = VariableTypes::default();
         let query_expression = Self::normalize_pattern(query_expression, &input_types);
-        let query_expression = Self::push_graph(query_expression, None, &input_types);
+        let query_expression = rewriter.push_graph(query_expression, None, &input_types);
         let planner = JoinReorderer {
             statistics,
             use_cost_model: true,
         };
         let query_expression = planner.reorder_joins(query_expression, &input_types, true);
-        let mut query_expression = Self::push_filters(query_expression, Vec::new(), &input_types);
+        let mut query_expression =
+            rewriter.push_filters(query_expression, Vec::new(), &input_types);
         planner.rewrite_filtered_joins(&mut query_expression, &VariableTypes::default);
         query_expression
     }
@@ -459,8 +465,15 @@ impl Optimizer {
             Expression::exists(expression)
         }
     }
+}
 
+struct GraphRewriter<'a> {
+    observes_graph: &'a dyn Fn(&NamedNode) -> bool,
+}
+
+impl GraphRewriter<'_> {
     fn push_filters(
+        &self,
         query_expression: QueryExpression,
         mut filters: Vec<Expression>,
         input_types: &VariableTypes,
@@ -499,8 +512,8 @@ impl Optimizer {
                 }
                 QueryExpression::filter(
                     QueryExpression::join(
-                        Self::push_filters(*left, left_filters, input_types),
-                        Self::push_filters(*right, right_filters, input_types),
+                        self.push_filters(*left, left_filters, input_types),
+                        self.push_filters(*right, right_filters, input_types),
                         algorithm,
                     ),
                     Expression::and_all(final_filters),
@@ -519,8 +532,8 @@ impl Optimizer {
                         right_filters.push(filter);
                     }
                 }
-                let left = Self::push_filters(*left, left_filters, input_types);
-                let right = Self::push_filters(*right, right_filters, &left_types);
+                let left = self.push_filters(*left, left_filters, input_types);
+                let right = self.push_filters(*right, right_filters, &left_types);
                 if let QueryExpression::Filter {
                     inner: inner_right,
                     expression,
@@ -565,8 +578,8 @@ impl Optimizer {
                 };
                 QueryExpression::filter(
                     QueryExpression::left_join(
-                        Self::push_filters(*left, left_filters, input_types),
-                        Self::push_filters(*right, right_filters, input_types),
+                        self.push_filters(*left, left_filters, input_types),
+                        self.push_filters(*right, right_filters, input_types),
                         expression,
                         algorithm,
                     ),
@@ -578,17 +591,21 @@ impl Optimizer {
                 right,
                 algorithm,
             } => QueryExpression::minus(
-                Self::push_filters(*left, filters, input_types),
-                Self::push_filters(*right, Vec::new(), input_types),
+                self.push_filters(*left, filters, input_types),
+                self.push_filters(*right, Vec::new(), input_types),
                 algorithm,
             ),
             QueryExpression::Graph { inner, graph_name } => {
                 let (filters_to_push, filters_to_write): (Vec<_>, Vec<_>) =
                     filters.into_iter().partition(|filter| {
-                        can_move_expression_across_graph(filter, Some(&graph_name))
+                        can_move_expression_across_graph(
+                            filter,
+                            Some(&graph_name),
+                            self.observes_graph,
+                        )
                     });
                 let mut pattern = QueryExpression::graph(
-                    Self::push_filters(*inner, filters_to_push, input_types),
+                    self.push_filters(*inner, filters_to_push, input_types),
                     graph_name,
                 );
                 if !filters_to_write.is_empty() {
@@ -620,11 +637,11 @@ impl Optimizer {
                         QueryExpression::extend(pattern, variable, expression),
                         Expression::and_all(final_filters),
                     );
-                    return Self::push_filters(*inner, inner_filters, input_types);
+                    return self.push_filters(*inner, inner_filters, input_types);
                 }
                 QueryExpression::filter(
                     QueryExpression::extend(
-                        Self::push_filters(*inner, inner_filters, input_types),
+                        self.push_filters(*inner, inner_filters, input_types),
                         variable,
                         expression,
                     ),
@@ -637,12 +654,12 @@ impl Optimizer {
                 } else {
                     filters.push(expression)
                 }
-                Self::push_filters(*inner, filters, input_types)
+                self.push_filters(*inner, filters, input_types)
             }
             QueryExpression::Union { inner } => QueryExpression::union_all(
                 inner
                     .into_iter()
-                    .map(|c| Self::push_filters(c, filters.clone(), input_types)),
+                    .map(|c| self.push_filters(c, filters.clone(), input_types)),
             ),
             QueryExpression::Slice {
                 inner,
@@ -650,17 +667,17 @@ impl Optimizer {
                 limit,
             } => QueryExpression::filter(
                 QueryExpression::slice(
-                    Self::push_filters(*inner, Vec::new(), input_types),
+                    self.push_filters(*inner, Vec::new(), input_types),
                     offset,
                     limit,
                 ),
                 Expression::and_all(filters),
             ),
             QueryExpression::Distinct { inner } => {
-                QueryExpression::distinct(Self::push_filters(*inner, filters, input_types))
+                QueryExpression::distinct(self.push_filters(*inner, filters, input_types))
             }
             QueryExpression::Reduced { inner } => {
-                QueryExpression::reduced(Self::push_filters(*inner, filters, input_types))
+                QueryExpression::reduced(self.push_filters(*inner, filters, input_types))
             }
             QueryExpression::Project { inner, variables } => {
                 let mut inner_filters = Vec::new();
@@ -679,7 +696,7 @@ impl Optimizer {
                         final_filters.push(filter);
                     }
                 }
-                let inner = Self::push_filters(
+                let inner = self.push_filters(
                     *inner,
                     inner_filters,
                     &input_types.restricted_to(&variables),
@@ -698,7 +715,7 @@ impl Optimizer {
                 )
             }
             QueryExpression::OrderBy { inner, expression } => QueryExpression::order_by(
-                Self::push_filters(*inner, filters, input_types),
+                self.push_filters(*inner, filters, input_types),
                 expression,
             ),
             QueryExpression::Service { .. } => {
@@ -724,7 +741,7 @@ impl Optimizer {
                     });
                 QueryExpression::filter(
                     QueryExpression::group(
-                        Self::push_filters(*inner, inner_filters, input_types),
+                        self.push_filters(*inner, inner_filters, input_types),
                         variables,
                         aggregates,
                     ),
@@ -735,6 +752,7 @@ impl Optimizer {
     }
 
     fn push_graph(
+        &self,
         query_expression: QueryExpression,
         current_graph: Option<NamedNodePattern>,
         input_types: &VariableTypes,
@@ -763,15 +781,15 @@ impl Optimizer {
                 if let Some(current_graph) = current_graph {
                     if current_graph == graph_name {
                         // Same graph name, no need to keep the outer one
-                        Self::push_graph(*inner, Some(graph_name), input_types)
+                        self.push_graph(*inner, Some(graph_name), input_types)
                     } else {
                         QueryExpression::graph(
-                            Self::push_graph(*inner, Some(graph_name), input_types),
+                            self.push_graph(*inner, Some(graph_name), input_types),
                             current_graph,
                         )
                     }
                 } else {
-                    Self::push_graph(*inner, Some(graph_name), input_types)
+                    self.push_graph(*inner, Some(graph_name), input_types)
                 }
             }
             QueryExpression::Join {
@@ -782,33 +800,37 @@ impl Optimizer {
                 if matches!(*left, QueryExpression::Values { .. }) {
                     QueryExpression::join(
                         *left,
-                        Self::push_graph(*right, current_graph, input_types),
+                        self.push_graph(*right, current_graph, input_types),
                         algorithm,
                     )
                 } else if matches!(*right, QueryExpression::Values { .. }) {
                     QueryExpression::join(
-                        Self::push_graph(*left, current_graph, input_types),
+                        self.push_graph(*left, current_graph, input_types),
                         *right,
                         algorithm,
                     )
                 } else {
                     QueryExpression::join(
-                        Self::push_graph(*left, current_graph.clone(), input_types),
-                        Self::push_graph(*right, current_graph, input_types),
+                        self.push_graph(*left, current_graph.clone(), input_types),
+                        self.push_graph(*right, current_graph, input_types),
                         algorithm,
                     )
                 }
             }
             QueryExpression::Filter { inner, expression } => {
-                if can_move_expression_across_graph(&expression, current_graph.as_ref()) {
+                if can_move_expression_across_graph(
+                    &expression,
+                    current_graph.as_ref(),
+                    self.observes_graph,
+                ) {
                     QueryExpression::filter(
-                        Self::push_graph(*inner, current_graph, input_types),
+                        self.push_graph(*inner, current_graph, input_types),
                         expression,
                     )
                 } else {
                     wrap_in_possible_graph(
                         QueryExpression::filter(
-                            Self::push_graph(*inner, None, input_types),
+                            self.push_graph(*inner, None, input_types),
                             expression,
                         ),
                         current_graph,
@@ -818,7 +840,7 @@ impl Optimizer {
             QueryExpression::Union { inner } => QueryExpression::union_all(
                 inner
                     .into_iter()
-                    .map(|c| Self::push_graph(c, current_graph.clone(), input_types)),
+                    .map(|c| self.push_graph(c, current_graph.clone(), input_types)),
             ),
             QueryExpression::LeftJoin {
                 left,
@@ -826,22 +848,25 @@ impl Optimizer {
                 expression,
                 algorithm,
             } => {
-                if can_move_expression_across_graph(&expression, current_graph.as_ref())
-                    && !matches!(&current_graph, Some(NamedNodePattern::Variable(v))
+                if can_move_expression_across_graph(
+                    &expression,
+                    current_graph.as_ref(),
+                    self.observes_graph,
+                ) && !matches!(&current_graph, Some(NamedNodePattern::Variable(v))
                         if infer_query_expression_types(&right, input_types.clone()).get(v)
                             != VariableType::UNDEF)
                 {
                     QueryExpression::left_join(
-                        Self::push_graph(*left, current_graph.clone(), input_types),
-                        Self::push_graph(*right, current_graph, input_types),
+                        self.push_graph(*left, current_graph.clone(), input_types),
+                        self.push_graph(*right, current_graph, input_types),
                         expression,
                         algorithm,
                     )
                 } else {
                     wrap_in_possible_graph(
                         QueryExpression::left_join(
-                            Self::push_graph(*left, None, input_types),
-                            Self::push_graph(*right, None, input_types),
+                            self.push_graph(*left, None, input_types),
+                            self.push_graph(*right, None, input_types),
                             expression,
                             algorithm,
                         ),
@@ -852,8 +877,8 @@ impl Optimizer {
             #[cfg(feature = "sep-0006")]
             QueryExpression::Lateral { left, right } => wrap_in_possible_graph(
                 QueryExpression::lateral(
-                    Self::push_graph(*left, None, input_types),
-                    Self::push_graph(*right, None, input_types),
+                    self.push_graph(*left, None, input_types),
+                    self.push_graph(*right, None, input_types),
                 ),
                 current_graph,
             ),
@@ -863,17 +888,21 @@ impl Optimizer {
                 expression,
             } => {
                 if !matches!(&current_graph, Some(NamedNodePattern::Variable(v)) if variable == *v)
-                    && can_move_expression_across_graph(&expression, current_graph.as_ref())
+                    && can_move_expression_across_graph(
+                        &expression,
+                        current_graph.as_ref(),
+                        self.observes_graph,
+                    )
                 {
                     QueryExpression::extend(
-                        Self::push_graph(*inner, current_graph, input_types),
+                        self.push_graph(*inner, current_graph, input_types),
                         variable,
                         expression,
                     )
                 } else {
                     wrap_in_possible_graph(
                         QueryExpression::extend(
-                            Self::push_graph(*inner, None, input_types),
+                            self.push_graph(*inner, None, input_types),
                             variable,
                             expression,
                         ),
@@ -902,15 +931,15 @@ impl Optimizer {
                 {
                     // We know we are not in the disjoint case, we can propagate
                     QueryExpression::minus(
-                        Self::push_graph(*left, current_graph.clone(), input_types),
-                        Self::push_graph(*right, current_graph, input_types),
+                        self.push_graph(*left, current_graph.clone(), input_types),
+                        self.push_graph(*right, current_graph, input_types),
                         algorithm,
                     )
                 } else {
                     wrap_in_possible_graph(
                         QueryExpression::minus(
-                            Self::push_graph(*left, None, input_types),
-                            Self::push_graph(*right, None, input_types),
+                            self.push_graph(*left, None, input_types),
+                            self.push_graph(*right, None, input_types),
                             algorithm,
                         ),
                         current_graph,
@@ -918,25 +947,25 @@ impl Optimizer {
                 }
             }
             QueryExpression::OrderBy { inner, expression } => wrap_in_possible_graph(
-                QueryExpression::order_by(Self::push_graph(*inner, None, input_types), expression),
+                QueryExpression::order_by(self.push_graph(*inner, None, input_types), expression),
                 current_graph,
             ),
             QueryExpression::Project { inner, variables } => wrap_in_possible_graph(
-                QueryExpression::project(Self::push_graph(*inner, None, input_types), variables),
+                QueryExpression::project(self.push_graph(*inner, None, input_types), variables),
                 current_graph,
             ),
             QueryExpression::Distinct { inner } => {
-                QueryExpression::distinct(Self::push_graph(*inner, current_graph, input_types))
+                QueryExpression::distinct(self.push_graph(*inner, current_graph, input_types))
             }
             QueryExpression::Reduced { inner } => {
-                QueryExpression::distinct(Self::push_graph(*inner, current_graph, input_types))
+                QueryExpression::distinct(self.push_graph(*inner, current_graph, input_types))
             }
             QueryExpression::Slice {
                 inner,
                 offset,
                 limit,
             } => wrap_in_possible_graph(
-                QueryExpression::slice(Self::push_graph(*inner, None, input_types), offset, limit),
+                QueryExpression::slice(self.push_graph(*inner, None, input_types), offset, limit),
                 current_graph,
             ),
             QueryExpression::Group {
@@ -945,7 +974,7 @@ impl Optimizer {
                 aggregates,
             } => wrap_in_possible_graph(
                 QueryExpression::group(
-                    Self::push_graph(*inner, None, input_types),
+                    self.push_graph(*inner, None, input_types),
                     variables,
                     aggregates,
                 ),
@@ -956,7 +985,7 @@ impl Optimizer {
                 inner,
                 silent,
             } => wrap_in_possible_graph(
-                QueryExpression::service(Self::push_graph(*inner, None, input_types), name, silent),
+                QueryExpression::service(self.push_graph(*inner, None, input_types), name, silent),
                 current_graph,
             ),
         }
@@ -2630,8 +2659,9 @@ fn expression_uses_variable(expression: &Expression, variable: &Variable) -> boo
 fn can_move_expression_across_graph(
     expression: &Expression,
     graph_name: Option<&NamedNodePattern>,
+    observes_graph: &dyn Fn(&NamedNode) -> bool,
 ) -> bool {
-    !does_contain_exists(expression)
+    !depends_on_active_graph(expression, observes_graph)
         && !matches!(graph_name, Some(NamedNodePattern::Variable(v))
             if expression_uses_variable(expression, v))
 }
@@ -3497,19 +3527,23 @@ fn is_simple_bgp(pattern: &QueryExpression) -> bool {
 }
 
 fn does_contain_exists(expression: &Expression) -> bool {
+    depends_on_active_graph(expression, &|_| false)
+}
+
+fn depends_on_active_graph(
+    expression: &Expression,
+    observes_graph: &dyn Fn(&NamedNode) -> bool,
+) -> bool {
+    let depends = |e: &Expression| depends_on_active_graph(e, observes_graph);
     match expression {
         Expression::Exists(_) => true,
         Expression::NamedNode(_)
         | Expression::Literal(_)
         | Expression::Variable(_)
         | Expression::Bound(_) => false,
-        Expression::Or(e)
-        | Expression::And(e)
-        | Expression::Coalesce(e)
-        | Expression::FunctionCall(_, e) => e.iter().any(does_contain_exists),
-        Expression::If(a, b, c) => {
-            does_contain_exists(a) || does_contain_exists(b) || does_contain_exists(c)
-        }
+        Expression::Or(e) | Expression::And(e) | Expression::Coalesce(e) => e.iter().any(depends),
+        Expression::FunctionCall(name, e) => observes_graph(name) || e.iter().any(depends),
+        Expression::If(a, b, c) => depends(a) || depends(b) || depends(c),
     }
 }
 

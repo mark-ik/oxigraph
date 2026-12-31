@@ -1,6 +1,7 @@
 #[cfg(feature = "sparql-12")]
 use crate::ExpressionTriple;
 use crate::dataset::ExpressionTerm;
+use crate::{FunctionContext, QueryEvaluationError};
 use md5::{Digest, Md5};
 use oxiri::{Iri, IriRef};
 #[cfg(feature = "sparql-12")]
@@ -27,8 +28,21 @@ use std::str::FromStr;
 use std::sync::Arc;
 use thiserror::Error;
 
-pub type CustomFunctionRegistry =
-    HashMap<NamedNode, Arc<dyn (Fn(&[ExpressionTerm]) -> Option<ExpressionTerm>) + Send + Sync>>;
+pub type CustomFunctionRegistry = HashMap<NamedNode, CustomFunction>;
+
+type StrictFunction = dyn Fn(&[ExpressionTerm]) -> Option<ExpressionTerm> + Send + Sync;
+type ContextualFunction = dyn Fn(
+        &FunctionContext,
+        &[Option<ExpressionTerm>],
+    ) -> Result<Option<ExpressionTerm>, QueryEvaluationError>
+    + Send
+    + Sync;
+
+#[derive(Clone)]
+pub enum CustomFunction {
+    Strict(Arc<StrictFunction>),
+    Contextual(Arc<ContextualFunction>),
+}
 
 const REGEX_SIZE_LIMIT: usize = 1_000_000;
 
@@ -65,7 +79,10 @@ pub trait ExpressionEvaluatorContext<'a> {
     type Term: Clone + Eq + 'a;
     type Tuple: 'a;
     fn blank_nodes(tuple: &Self::Tuple) -> &BlankNodeScope;
-    type Error;
+    type Error: From<QueryEvaluationError>;
+    fn build_function_context(
+        &mut self,
+    ) -> impl Fn(&Self::Tuple) -> Result<FunctionContext, Self::Error> + 'a;
 
     fn build_variable_lookup(
         &mut self,
@@ -222,13 +239,38 @@ where
                     .iter()
                     .map(|e| build_expression_evaluator(e, context))
                     .collect::<Result<Vec<_>, _>>()?;
-                return Ok(Rc::new(move |tuple| {
-                    let mut values = Vec::with_capacity(args.len());
-                    for evaluator in &args {
-                        values.push(try_or_ok!(evaluator(tuple)?));
+                return match function {
+                    CustomFunction::Strict(function) => Ok(Rc::new(move |tuple| {
+                        let mut values = Vec::with_capacity(args.len());
+                        for evaluator in &args {
+                            values.push(try_or_ok!(evaluator(tuple)?));
+                        }
+                        Ok(function(&values))
+                    })),
+                    CustomFunction::Contextual(function) => {
+                        let graph_context = context.build_function_context();
+                        let direct_variables = parameters
+                            .iter()
+                            .map(|arg| matches!(arg, Expression::Variable(_)))
+                            .collect::<Vec<_>>();
+                        Ok(Rc::new(move |tuple| {
+                            let call = graph_context(tuple)?;
+                            call.cancellation_token.ensure_alive()?;
+                            let mut values = Vec::with_capacity(args.len());
+                            for (evaluate, direct) in args.iter().zip(&direct_variables) {
+                                let value = evaluate(tuple)?;
+                                if value.is_none() && !direct {
+                                    return Ok(None);
+                                }
+                                values.push(value);
+                            }
+                            call.cancellation_token.ensure_alive()?;
+                            let result = function(&call, &values)?;
+                            call.cancellation_token.ensure_alive()?;
+                            Ok(result)
+                        }))
                     }
-                    Ok(function(&values))
-                }));
+                };
             }
             if *function == sparql::LOGICAL_NOT {
                 let [e] = extract_parameters(function, parameters)?;

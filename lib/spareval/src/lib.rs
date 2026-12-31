@@ -20,7 +20,8 @@ pub use crate::error::QueryEvaluationError;
 pub use crate::eval::CancellationToken;
 use crate::eval::{EvalNodeWithStats, SimpleEvaluator, Timer};
 use crate::expression::{
-    BlankNodeScope, CustomFunctionRegistry, ExpressionEvaluatorContext, build_expression_evaluator,
+    BlankNodeScope, CustomFunction, CustomFunctionRegistry, ExpressionEvaluatorContext,
+    build_expression_evaluator,
 };
 pub use crate::model::{QueryResults, QuerySolution, QuerySolutionIter, QueryTripleIter};
 use crate::service::ServiceHandlerRegistry;
@@ -43,6 +44,18 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::{fmt, io};
+
+/// Execution facts for a graph-sensitive function. The callback receives no
+/// dataset or network capability. It can use the graph name with an index
+/// supplied by its caller, subject to that caller's access rules.
+pub struct FunctionContext {
+    /// The innermost GRAPH at the point of evaluation, otherwise the default graph.
+    pub active_graph: GraphName,
+    /// The same instant used by NOW() for this execution.
+    pub now: DateTime,
+    /// Share this token with nested work.
+    pub cancellation_token: CancellationToken,
+}
 
 /// Evaluates a query against a given [RDF dataset](https://www.w3.org/TR/rdf11-concepts/#dfn-rdf-dataset)
 ///
@@ -78,6 +91,7 @@ pub struct QueryEvaluator {
     without_optimizations: bool,
     run_stats: bool,
     cancellation_token: Option<CancellationToken>,
+    now: Option<DateTime>,
 }
 
 impl Default for QueryEvaluator {
@@ -96,6 +110,7 @@ impl QueryEvaluator {
             without_optimizations: false,
             run_stats: false,
             cancellation_token: None,
+            now: None,
         }
     }
 
@@ -181,7 +196,38 @@ impl QueryEvaluator {
         name: NamedNode,
         evaluator: impl Fn(&[ExpressionTerm]) -> Option<ExpressionTerm> + Send + Sync + 'static,
     ) -> Self {
-        self.custom_functions.insert(name, Arc::new(evaluator));
+        self.custom_functions
+            .insert(name, CustomFunction::Strict(Arc::new(evaluator)));
+        self
+    }
+
+    /// Registers a graph-aware function. A directly supplied unbound variable
+    /// appears as None. Other expression errors still prevent invocation.
+    /// Return Ok(None) for a SPARQL expression error or Err for a failed execution
+    /// (for example, cancellation). A later registration replaces an earlier one.
+    #[must_use]
+    pub fn with_contextual_function(
+        mut self,
+        name: NamedNode,
+        evaluator: impl Fn(
+            &FunctionContext,
+            &[Option<ExpressionTerm>],
+        ) -> Result<Option<ExpressionTerm>, QueryEvaluationError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.custom_functions
+            .insert(name, CustomFunction::Contextual(Arc::new(evaluator)));
+        self
+    }
+
+    /// Supplies one NOW() instant to queries and standalone expressions, e.g.
+    /// for multiple constraints in one validation. By default each execution
+    /// takes a fresh reading.
+    #[must_use]
+    pub fn with_now(mut self, now: DateTime) -> Self {
+        self.now = Some(now);
         self
     }
 
@@ -346,6 +392,7 @@ impl QueryEvaluator {
     ) -> Option<ExpressionTerm> {
         struct Context<'a> {
             now: Option<DateTime>,
+            token: Option<&'a CancellationToken>,
             custom_functions: &'a CustomFunctionRegistry,
         }
 
@@ -420,6 +467,20 @@ impl QueryEvaluator {
                 Ok
             }
 
+            fn build_function_context(
+                &mut self,
+            ) -> impl Fn(&Self::Tuple) -> Result<FunctionContext, Self::Error> + 'a {
+                let now = self.now();
+                let cancellation_token = self.token.cloned().unwrap_or_default();
+                move |_| {
+                    Ok(FunctionContext {
+                        active_graph: GraphName::DefaultGraph,
+                        now,
+                        cancellation_token: cancellation_token.clone(),
+                    })
+                }
+            }
+
             fn now(&mut self) -> DateTime {
                 *self.now.get_or_insert_with(DateTime::now)
             }
@@ -436,7 +497,8 @@ impl QueryEvaluator {
         build_expression_evaluator(
             expression,
             &mut Context {
-                now: None,
+                now: self.now,
+                token: self.cancellation_token.as_ref(),
                 custom_functions: &self.custom_functions,
             },
         )
@@ -541,6 +603,7 @@ impl QueryEvaluator {
         SimpleEvaluator::new(
             dataset,
             base_iri.cloned(),
+            self.now.unwrap_or_else(DateTime::now),
             Rc::new(self.service_handler.clone()),
             Rc::new(self.custom_functions.clone()),
             Rc::new(self.custom_aggregate_functions.clone()),
@@ -666,9 +729,15 @@ impl PreparedQuery<'_> {
         };
         let mut pattern = QueryExpression::from(expression);
         if !self.evaluator.without_optimizations {
-            pattern = Optimizer::optimize_query_expression_with(
+            pattern = Optimizer::optimize_with_graph_functions(
                 pattern,
                 &QueryDatasetStatistics::new(&dataset, &self.dataset),
+                &|name| {
+                    matches!(
+                        self.evaluator.custom_functions.get(name),
+                        Some(CustomFunction::Contextual(_))
+                    )
+                },
             );
         }
         let planning_duration = start_planning.elapsed();
@@ -785,9 +854,15 @@ impl<'a> PreparedDeleteInsertUpdate<'a> {
     ) -> Result<DeleteInsertIter<'b, 'a>, QueryEvaluationError> {
         let mut pattern = QueryExpression::from(&*self.operation.pattern);
         if !self.evaluator.without_optimizations {
-            pattern = Optimizer::optimize_query_expression_with(
+            pattern = Optimizer::optimize_with_graph_functions(
                 pattern,
                 &QueryDatasetStatistics::new(&dataset, &self.dataset),
+                &|name| {
+                    matches!(
+                        self.evaluator.custom_functions.get(name),
+                        Some(CustomFunction::Contextual(_))
+                    )
+                },
             );
         }
         let (solutions, _) = self
