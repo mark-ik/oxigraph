@@ -945,11 +945,16 @@ impl QueryExpression {
                 }
                 inner.lookup_in_scope_variables(callback);
             }
-            Self::Extend {
-                inner, variable, ..
-            } => {
-                callback(variable);
-                inner.lookup_in_scope_variables(callback);
+            Self::Extend { .. } => {
+                let mut pattern = self;
+                while let Self::Extend {
+                    inner, variable, ..
+                } = pattern
+                {
+                    callback(variable);
+                    pattern = inner;
+                }
+                pattern.lookup_in_scope_variables(callback);
             }
             Self::Minus { left, .. } => left.lookup_in_scope_variables(callback),
             Self::Group {
@@ -1031,14 +1036,19 @@ impl QueryExpression {
                 }
                 inner.lookup_used_variables(callback);
             }
-            Self::Extend {
-                inner,
-                variable,
-                expression,
-            } => {
-                callback(variable);
-                expression.lookup_used_variables(callback);
-                inner.lookup_used_variables(callback);
+            Self::Extend { .. } => {
+                let mut pattern = self;
+                while let Self::Extend {
+                    inner,
+                    variable,
+                    expression,
+                } = pattern
+                {
+                    callback(variable);
+                    expression.lookup_used_variables(callback);
+                    pattern = inner;
+                }
+                pattern.lookup_used_variables(callback);
             }
             Self::Group {
                 inner,

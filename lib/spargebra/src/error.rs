@@ -11,6 +11,13 @@ pub struct SparqlSyntaxError {
 }
 
 impl SparqlSyntaxError {
+    pub(crate) fn limit(text: &str, span: SimpleSpan, message: String) -> Self {
+        Self {
+            message,
+            location: TextPosition::from_text_span(text, span),
+        }
+    }
+
     pub(crate) fn from_chumsky<T: fmt::Display>(errors: Vec<Rich<'_, T>>, text: &str) -> Self {
         errors.into_iter().next().map_or_else(
             || SparqlSyntaxError {

@@ -664,6 +664,12 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             QueryExpression::Union { inner } => {
                 self.union_evaluator(inner, encoded_variables, &mut stat_children)
             }
+            QueryExpression::ExtendSequence { inner, bindings } => self.extend_sequence_evaluator(
+                inner,
+                bindings,
+                encoded_variables,
+                &mut stat_children,
+            ),
             QueryExpression::Extend {
                 inner,
                 variable,
@@ -1415,6 +1421,53 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 current_iterator: Box::new(empty()),
                 current_plan: 0,
             })
+        }))
+    }
+
+    fn extend_sequence_evaluator(
+        &self,
+        inner: &QueryExpression,
+        bindings: &[(Variable, Expression)],
+        encoded_variables: &mut Vec<Variable>,
+        stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
+    ) -> Result<InternalTupleEvaluator<'a, D::InternalTerm>, QueryEvaluationError> {
+        let (child, child_stats) = self.query_expression_evaluator(inner, encoded_variables);
+        stat_children.push(child_stats);
+        let child = child?;
+        let mut steps = Vec::with_capacity(bindings.len());
+        for (variable, expression) in bindings {
+            let position = encode_variable(encoded_variables, variable);
+            let step = if let Some(evaluator) =
+                self.internal_expression_evaluator(expression, encoded_variables, stat_children)?
+            {
+                evaluator
+            } else {
+                let evaluator =
+                    self.expression_evaluator(expression, encoded_variables, stat_children)?;
+                let dataset = Rc::clone(&self.dataset);
+                Rc::new(move |tuple: &InternalTuple<D::InternalTerm>| {
+                    evaluator(tuple)?
+                        .map(|v| dataset.internalize_expression_term(v))
+                        .transpose()
+                })
+            };
+            steps.push((position, step));
+        }
+        let steps = Rc::new(steps);
+        let token = self.dataset.cancellation_token.clone();
+        Ok(Rc::new(move |from| {
+            let steps = Rc::clone(&steps);
+            let token = token.clone();
+            Box::new(child(from).map(move |tuple| {
+                let mut tuple = tuple?;
+                for (position, evaluate) in steps.iter() {
+                    token.ensure_alive()?;
+                    if let Some(value) = evaluate(&tuple)? {
+                        tuple.set(*position, value);
+                    }
+                }
+                Ok(tuple)
+            }))
         }))
     }
 
@@ -4126,6 +4179,17 @@ impl fmt::Debug for EvalNodeWithStats {
 fn eval_node_label(node: &QueryExpression) -> String {
     match node {
         QueryExpression::Distinct { .. } => "Distinct(Hash)".to_owned(),
+        QueryExpression::ExtendSequence { bindings, .. } => format!(
+            "ExtendSequence({})",
+            bindings
+                .iter()
+                .map(|(variable, expression)| format!(
+                    "{} -> {variable}",
+                    display_expression(expression)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         QueryExpression::Extend {
             expression,
             variable,

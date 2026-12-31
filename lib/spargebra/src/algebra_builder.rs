@@ -631,8 +631,19 @@ impl<'a> AlgebraBuilder<'a> {
 
     fn build_graph_pattern(
         &mut self,
-        graph_pattern: ast::GraphPattern<'a>,
+        mut graph_pattern: ast::GraphPattern<'a>,
     ) -> Result<QueryExpression, AlgebraBuilderError> {
+        // A single nested group translates to the join with an empty
+        // pattern. Unwrap those identity joins without recursive frames.
+        while let ast::GraphPattern::Group(elements) = &mut graph_pattern
+            && let [before, element, after] = elements.as_mut_slice()
+            && matches!(&before.inner, ast::GraphPatternElement::Triples(t) if t.is_empty())
+            && matches!(&after.inner, ast::GraphPatternElement::Triples(t) if t.is_empty())
+            && let ast::GraphPatternElement::Union(children) = &mut element.inner
+            && children.len() == 1
+        {
+            graph_pattern = children.pop().unwrap();
+        }
         Ok(match graph_pattern {
             ast::GraphPattern::SubSelect(sub_select) => self.build_select(
                 sub_select.select_clause,
@@ -643,8 +654,19 @@ impl<'a> AlgebraBuilder<'a> {
             )?,
             ast::GraphPattern::Group(elements) => {
                 let mut g = QueryExpression::default();
-                let mut filter: Option<Expression> = None;
+                let mut conditions = Vec::new();
+                let mut bind_scope = None;
                 for element in elements {
+                    if matches!(&element.inner, ast::GraphPatternElement::Triples(t) if t.is_empty())
+                    {
+                        continue;
+                    }
+                    if !matches!(
+                        element.inner,
+                        ast::GraphPatternElement::Bind(..) | ast::GraphPatternElement::Filter(_)
+                    ) {
+                        bind_scope = None;
+                    }
                     match element.inner {
                         ast::GraphPatternElement::Optional(p) => {
                             // We remove filters from the inner
@@ -691,13 +713,14 @@ impl<'a> AlgebraBuilder<'a> {
                         }
                         ast::GraphPatternElement::Bind(expression, var) => {
                             let variable = Self::build_variable(var);
-                            let mut is_variable_overridden = false;
-                            g.on_in_scope_variable(|v| {
-                                if *v == variable {
-                                    is_variable_overridden = true;
-                                }
+                            let scope = bind_scope.get_or_insert_with(|| {
+                                let mut scope = HashSet::new();
+                                g.on_in_scope_variable(|v| {
+                                    scope.insert(v.clone());
+                                });
+                                scope
                             });
-                            if is_variable_overridden {
+                            if !scope.insert(variable.clone()) {
                                 return Err(AlgebraBuilderError::new(
                                     element.span,
                                     format!(
@@ -719,11 +742,7 @@ impl<'a> AlgebraBuilder<'a> {
                                 expr,
                                 "Aggregation functions cannot be used in FILTER",
                             )?;
-                            filter = Some(if let Some(f) = filter {
-                                Expression::And(Box::new(f), Box::new(expr))
-                            } else {
-                                expr
-                            })
+                            conditions.push(expr);
                         }
                         ast::GraphPatternElement::Triples(triples) => {
                             let mut translated_triple_patterns = Vec::new();
@@ -859,7 +878,7 @@ impl<'a> AlgebraBuilder<'a> {
                     }
                 }
 
-                if let Some(expr) = filter {
+                if let Some(expr) = combine_filters(conditions) {
                     QueryExpression::Filter {
                         expr,
                         inner: Box::new(g),
@@ -2130,6 +2149,25 @@ fn find_unbound_variable<'a>(
             find_unbound_variable(c, variables)
         }
     }
+}
+
+// A flat group of FILTERs must not create a recursive expression per
+// statement. Preserve evaluation order and the small-query tree shape.
+fn combine_filters(mut conditions: Vec<Expression>) -> Option<Expression> {
+    let and = |left, right| Expression::And(Box::new(left), Box::new(right));
+    while conditions.len() > 32 {
+        let mut level = Vec::with_capacity(conditions.len().div_ceil(2));
+        let mut items = conditions.into_iter();
+        while let Some(left) = items.next() {
+            level.push(if let Some(right) = items.next() {
+                and(left, right)
+            } else {
+                left
+            });
+        }
+        conditions = level;
+    }
+    conditions.into_iter().reduce(and)
 }
 
 fn new_join(l: QueryExpression, r: QueryExpression) -> QueryExpression {

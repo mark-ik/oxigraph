@@ -9,6 +9,7 @@ mod algebra_builder;
 mod ast;
 mod error;
 mod lexer;
+mod limits;
 mod parser;
 pub mod query;
 pub mod term;
@@ -42,12 +43,29 @@ pub struct SparqlParser {
     base_iri: Option<Iri<OxString>>,
     prefixes: HashMap<OxString, Iri<OxString>>,
     custom_aggregate_functions: HashSet<NamedNode>,
+    limits: limits::Limits,
 }
 
 impl SparqlParser {
     #[inline]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the maximum nesting inside a query or update (default 128).
+    /// This is independent of the length of a flat group of patterns.
+    #[inline]
+    pub fn with_max_nesting(mut self, limit: usize) -> Self {
+        self.limits.nesting = limit;
+        self
+    }
+
+    /// Sets the maximum depth of ungrouped operator chains (default 256).
+    /// Use this to bound left-associative arithmetic and property paths.
+    #[inline]
+    pub fn with_max_depth(mut self, limit: usize) -> Self {
+        self.limits.operators = limit;
+        self
     }
 
     /// Provides an IRI that could be used to resolve the operation relative IRIs.
@@ -123,6 +141,7 @@ impl SparqlParser {
     /// ```
     pub fn parse_query(&self, query: &str) -> Result<Query, SparqlSyntaxError> {
         let tokens = lex_sparql(query);
+        self.limits.check(&tokens, query)?;
         let ast = parse_sparql_query(&tokens, query.len())
             .map_err(|e| SparqlSyntaxError::from_chumsky(e, query))?;
         AlgebraBuilder::new(
@@ -146,6 +165,7 @@ impl SparqlParser {
     /// ```
     pub fn parse_update(&self, update: &str) -> Result<Update, SparqlSyntaxError> {
         let tokens = lex_sparql(update);
+        self.limits.check(&tokens, update)?;
         let ast = parse_sparql_update(&tokens, update.len())
             .map_err(|e| SparqlSyntaxError::from_chumsky(e, update))?;
         AlgebraBuilder::new(

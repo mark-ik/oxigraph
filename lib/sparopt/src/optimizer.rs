@@ -1,5 +1,5 @@
 use crate::algebra::{
-    AggregateExpression, Expression, JoinAlgorithm, LeftJoinAlgorithm, MinusAlgorithm,
+    AggregateExpression, Expression, JOIN_BATCH, JoinAlgorithm, LeftJoinAlgorithm, MinusAlgorithm,
     QueryExpression,
 };
 use crate::statistics::{NoStatistics, Statistics};
@@ -115,6 +115,12 @@ impl Optimizer {
                     .into_iter()
                     .map(|e| Self::normalize_pattern(e, input_types)),
             ),
+            QueryExpression::ExtendSequence { inner, bindings } => {
+                QueryExpression::ExtendSequence {
+                    inner: Box::new(Self::normalize_pattern(*inner, input_types)),
+                    bindings,
+                }
+            }
             QueryExpression::Extend {
                 inner,
                 variable,
@@ -614,6 +620,13 @@ impl GraphRewriter<'_> {
                 }
                 pattern
             }
+            QueryExpression::ExtendSequence { inner, bindings } => QueryExpression::filter(
+                QueryExpression::ExtendSequence {
+                    inner: Box::new(self.push_filters(*inner, Vec::new(), input_types)),
+                    bindings,
+                },
+                Expression::and_all(filters),
+            ),
             QueryExpression::Extend {
                 mut inner,
                 expression,
@@ -882,6 +895,13 @@ impl GraphRewriter<'_> {
                 ),
                 current_graph,
             ),
+            QueryExpression::ExtendSequence { inner, bindings } => wrap_in_possible_graph(
+                QueryExpression::ExtendSequence {
+                    inner: Box::new(self.push_graph(*inner, None, input_types)),
+                    bindings,
+                },
+                current_graph,
+            ),
             QueryExpression::Extend {
                 inner,
                 variable,
@@ -1049,268 +1069,11 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
                     }
                 }
 
-                // We do first type inference
-                let to_reorder_types = to_reorder
-                    .iter()
-                    .map(|p| infer_query_expression_types(p, input_types.clone()))
-                    .collect::<Vec<_>>();
-
-                let estimates = to_reorder
-                    .iter()
-                    .map(|p| estimate(p, input_types, self.statistics))
-                    .collect::<Vec<_>>();
-                let all_data_based =
-                    self.use_cost_model && estimates.iter().all(|e| e.is_data_based);
-
-                // We do greedy join reordering
-                let mut output_cartesian_product_joins = Vec::new();
-                let mut not_yet_reordered_ids = vec![true; to_reorder.len()];
-                // We look for the next connected component to reorder and pick the smallest element
-                while let Some(next_entry_id) = not_yet_reordered_ids
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| **v)
-                    .map(|(i, _)| i)
-                    .min_by_key(|i| estimates[*i].rows)
-                {
-                    // Search a whole connected component when its costs are comparable.
-                    // Keep the existing greedy heuristic if any estimate is missing.
-                    if self.use_cost_model
-                        && to_reorder.len() > 2
-                        && estimates[next_entry_id].is_data_based
-                    {
-                        let mut component = vec![next_entry_id];
-                        let mut unseen = not_yet_reordered_ids.clone();
-                        unseen[next_entry_id] = false;
-                        let mut current = 0;
-                        while current < component.len() && component.len() < to_reorder.len() {
-                            let types = &to_reorder_types[component[current]];
-                            for (i, remaining) in unseen.iter_mut().enumerate() {
-                                if *remaining
-                                    && has_common_variables(
-                                        types,
-                                        &to_reorder_types[i],
-                                        input_types,
-                                    )
-                                {
-                                    *remaining = false;
-                                    component.push(i);
-                                }
-                            }
-                            current += 1;
-                        }
-                        component.sort_unstable();
-                        // Two-input joins keep the algorithm choice from the
-                        // existing greedy path. Search the ordering of larger groups.
-                        if component.len() > 2
-                            && component.iter().all(|id| estimates[*id].is_data_based)
-                            && let Some(plan) = (JoinOrderSearch {
-                                reorderer: self,
-                                operands: &to_reorder,
-                                originals: &not_reordered,
-                                types: &to_reorder_types,
-                                estimates: &estimates,
-                                input_types,
-                            })
-                            .search(&component)
-                        {
-                            not_yet_reordered_ids = unseen;
-                            output_cartesian_product_joins.push(self.build_join_order(
-                                plan,
-                                &to_reorder,
-                                &mut not_reordered,
-                                input_types,
-                            ));
-                            continue;
-                        }
-                    }
-                    not_yet_reordered_ids[next_entry_id] = false; // It's now done
-                    let mut output = self.plan_join_operand(
-                        to_reorder[next_entry_id].clone(),
-                        not_reordered[next_entry_id].take(),
-                        input_types,
-                    );
-                    let mut output_types = to_reorder_types[next_entry_id].clone();
-                    loop {
-                        let mut candidates = not_yet_reordered_ids
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, v)| **v)
-                            .map(|(i, _)| i)
-                            .filter(|i| {
-                                has_common_variables(
-                                    &output_types,
-                                    &to_reorder_types[*i],
-                                    input_types,
-                                )
-                            })
-                            .peekable();
-                        // A finished component needs no further size estimate.
-                        if candidates.peek().is_none() {
-                            break;
-                        }
-                        let left_estimate = estimate(&output, input_types, self.statistics);
-                        let left_rows = left_estimate.rows;
-                        let candidates = candidates
-                            .map(|i| {
-                                let bound = self
-                                    .for_loop_plan(
-                                        &to_reorder[i],
-                                        // A bushy hash plan may become an indexed lookup with
-                                        // a single outer row, even if its source lacks statistics.
-                                        not_reordered[i].as_ref().filter(|_| {
-                                            all_data_based
-                                                || (self.use_cost_model
-                                                    && left_rows <= 1
-                                                    && estimates[i].is_data_based)
-                                        }),
-                                        input_types,
-                                        ForLoopInput::new(&output_types, Some(&output)),
-                                    )
-                                    .map(|plan| {
-                                        let estimate =
-                                            estimate(&plan, &output_types, self.statistics);
-                                        (plan, estimate)
-                                    });
-                                (i, bound)
-                            })
-                            .collect::<Vec<_>>();
-                        // Under FILTER the greedy plan may reach a whole star through
-                        // a single high fan-out lookup. Let the next iteration start
-                        // that star independently and join the two branches by hash.
-                        if !self.use_cost_model
-                            && left_estimate.is_data_based
-                            && let [(id, Some((_, lookup)))] = candidates.as_slice()
-                            && lookup.is_data_based
-                            && lookup.rows > 1
-                            && let QueryExpression::QuadPattern {
-                                subject: TermPattern::Variable(subject),
-                                ..
-                            } = &to_reorder[*id]
-                            && output_types.get(subject) == VariableType::UNDEF
-                            && (JoinOrderSearch {
-                                reorderer: self,
-                                operands: &to_reorder,
-                                originals: &not_reordered,
-                                types: &to_reorder_types,
-                                estimates: &estimates,
-                                input_types,
-                            })
-                            .prefer_star_scan(
-                                subject,
-                                *id,
-                                &not_yet_reordered_ids,
-                                left_rows,
-                                *lookup,
-                            )
-                        {
-                            break;
-                        }
-                        // Compare candidates in the same units. Missing estimates for either
-                        // an unbound scan or a bound lookup require the legacy heuristic.
-                        let use_cost_model = self.use_cost_model
-                            && left_estimate.is_data_based
-                            && candidates.iter().all(|(i, bound)| {
-                                estimates[*i].is_data_based
-                                    && bound
-                                        .as_ref()
-                                        .is_none_or(|(_, estimate)| estimate.is_data_based)
-                            });
-                        let (next_id, _, bound_plan) = candidates
-                            .into_iter()
-                            .map(|(i, bound)| {
-                                let hash = estimates[i];
-                                if let Some((bound, bound_estimate)) = bound {
-                                    let lookup_cost = || {
-                                        hash.cheaper_for_loop(
-                                            left_rows,
-                                            matches!(output, QueryExpression::Values { .. }),
-                                            bound_estimate,
-                                        )
-                                    };
-                                    if use_cost_model {
-                                        if let Some(cost) = lookup_cost() {
-                                            return (i, cost, Some(bound));
-                                        }
-                                    } else if !needs_lookup_cost_check(
-                                        &output,
-                                        left_estimate,
-                                        &bound,
-                                    ) || lookup_cost().is_some()
-                                    {
-                                        // Even without a group count we can rule out costly
-                                        // repeated scans. Still rank all candidates by rows.
-                                        return (
-                                            i,
-                                            left_rows.saturating_mul(bound_estimate.rows),
-                                            Some(bound),
-                                        );
-                                    }
-                                }
-                                let cost = if use_cost_model {
-                                    hash.hash_cost(left_rows)
-                                } else {
-                                    hash_join_rows(
-                                        left_rows,
-                                        hash.rows,
-                                        join_keys(&output_types, &to_reorder_types[i], input_types)
-                                            .count(),
-                                    )
-                                };
-                                (i, cost, None)
-                            })
-                            .min_by_key(|(_, cost, _)| *cost)
-                            .unwrap();
-                        not_yet_reordered_ids[next_id] = false;
-                        let original = not_reordered[next_id].take();
-                        output = match bound_plan {
-                            #[cfg(feature = "sep-0006")]
-                            Some(bound) => {
-                                let right = self.plan_for_loop_join_right(
-                                    bound.into_owned(),
-                                    original,
-                                    input_types,
-                                    ForLoopInput::new(&output_types, Some(&output)),
-                                );
-                                QueryExpression::lateral(output, right)
-                            }
-                            _ => {
-                                let next = self.plan_join_operand(
-                                    to_reorder[next_id].clone(),
-                                    original,
-                                    input_types,
-                                );
-                                let next_rows = estimate(&next, input_types, self.statistics).rows;
-                                hash_join(
-                                    output,
-                                    left_rows,
-                                    next,
-                                    next_rows,
-                                    join_key_variables(
-                                        &output_types,
-                                        &to_reorder_types[next_id],
-                                        input_types,
-                                    ),
-                                )
-                            }
-                        };
-                        output_types.intersect_with(to_reorder_types[next_id].clone());
-                    }
-                    output_cartesian_product_joins.push(output);
-                }
-                let mut output = output_cartesian_product_joins
-                    .into_iter()
-                    .reduce(|left, right| {
-                        let keys = join_key_variables(
-                            &infer_query_expression_types(&left, input_types.clone()),
-                            &infer_query_expression_types(&right, input_types.clone()),
-                            input_types,
-                        );
-                        let left_rows = estimate(&left, input_types, self.statistics).rows;
-                        let right_rows = estimate(&right, input_types, self.statistics).rows;
-                        hash_join(left, left_rows, right, right_rows, keys)
-                    })
-                    .unwrap();
+                let mut output = if to_reorder.len() > JOIN_BATCH {
+                    self.plan_flat_group(&to_reorder, &mut not_reordered, input_types)
+                } else {
+                    self.plan_join_batch(&to_reorder, &mut not_reordered, input_types)
+                };
                 for (variable, expression) in lifted.into_iter().rev() {
                     output = if let Some(variable) = variable {
                         QueryExpression::extend(output, variable, expression)
@@ -1444,6 +1207,16 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
                 self.reorder_joins(*inner, input_types, replan_for_loop_join_right),
                 graph_name,
             ),
+            QueryExpression::ExtendSequence { inner, bindings } => {
+                QueryExpression::ExtendSequence {
+                    inner: Box::new(self.reorder_joins(
+                        *inner,
+                        input_types,
+                        replan_for_loop_join_right,
+                    )),
+                    bindings,
+                }
+            }
             QueryExpression::Extend {
                 inner,
                 expression,
@@ -1641,7 +1414,8 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
                     *pattern = std::mem::replace(inner.as_mut(), QueryExpression::empty());
                 }
             }
-            QueryExpression::Graph { inner, .. }
+            QueryExpression::ExtendSequence { inner, .. }
+            | QueryExpression::Graph { inner, .. }
             | QueryExpression::OrderBy { inner, .. }
             | QueryExpression::Distinct { inner }
             | QueryExpression::Reduced { inner }
@@ -1808,6 +1582,301 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
         keys.extend(other);
         keys.sort_unstable();
         Some((keys, plan))
+    }
+
+    fn plan_join_batch(
+        &self,
+        to_reorder: &[QueryExpression],
+        not_reordered: &mut [Option<QueryExpression>],
+        input_types: &VariableTypes,
+    ) -> QueryExpression {
+        // We do first type inference
+        let to_reorder_types = to_reorder
+            .iter()
+            .map(|p| infer_query_expression_types(p, input_types.clone()))
+            .collect::<Vec<_>>();
+
+        let estimates = to_reorder
+            .iter()
+            .map(|p| estimate(p, input_types, self.statistics))
+            .collect::<Vec<_>>();
+        let all_data_based = self.use_cost_model && estimates.iter().all(|e| e.is_data_based);
+
+        // We do greedy join reordering
+        let mut output_cartesian_product_joins = Vec::new();
+        let mut not_yet_reordered_ids = vec![true; to_reorder.len()];
+        // We look for the next connected component to reorder and pick the smallest element
+        while let Some(next_entry_id) = not_yet_reordered_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v)
+            .map(|(i, _)| i)
+            .min_by_key(|i| estimates[*i].rows)
+        {
+            // Search a whole connected component when its costs are comparable.
+            // Keep the existing greedy heuristic if any estimate is missing.
+            if self.use_cost_model && to_reorder.len() > 2 && estimates[next_entry_id].is_data_based
+            {
+                let mut component = vec![next_entry_id];
+                let mut unseen = not_yet_reordered_ids.clone();
+                unseen[next_entry_id] = false;
+                let mut current = 0;
+                while current < component.len() && component.len() < to_reorder.len() {
+                    let types = &to_reorder_types[component[current]];
+                    for (i, remaining) in unseen.iter_mut().enumerate() {
+                        if *remaining
+                            && has_common_variables(types, &to_reorder_types[i], input_types)
+                        {
+                            *remaining = false;
+                            component.push(i);
+                        }
+                    }
+                    current += 1;
+                }
+                component.sort_unstable();
+                // Two-input joins keep the algorithm choice from the
+                // existing greedy path. Search the ordering of larger groups.
+                if component.len() > 2
+                    && component.iter().all(|id| estimates[*id].is_data_based)
+                    && let Some(plan) = (JoinOrderSearch {
+                        reorderer: self,
+                        operands: to_reorder,
+                        originals: not_reordered,
+                        types: &to_reorder_types,
+                        estimates: &estimates,
+                        input_types,
+                    })
+                    .search(&component)
+                {
+                    not_yet_reordered_ids = unseen;
+                    output_cartesian_product_joins.push(self.build_join_order(
+                        plan,
+                        to_reorder,
+                        not_reordered,
+                        input_types,
+                    ));
+                    continue;
+                }
+            }
+            not_yet_reordered_ids[next_entry_id] = false; // It's now done
+            let mut output = self.plan_join_operand(
+                to_reorder[next_entry_id].clone(),
+                not_reordered[next_entry_id].take(),
+                input_types,
+            );
+            let mut output_types = to_reorder_types[next_entry_id].clone();
+            loop {
+                let mut candidates = not_yet_reordered_ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| **v)
+                    .map(|(i, _)| i)
+                    .filter(|i| {
+                        has_common_variables(&output_types, &to_reorder_types[*i], input_types)
+                    })
+                    .peekable();
+                // A finished component needs no further size estimate.
+                if candidates.peek().is_none() {
+                    break;
+                }
+                let left_estimate = estimate(&output, input_types, self.statistics);
+                let left_rows = left_estimate.rows;
+                let candidates = candidates
+                    .map(|i| {
+                        let bound = self
+                            .for_loop_plan(
+                                &to_reorder[i],
+                                // A bushy hash plan may become an indexed lookup with
+                                // a single outer row, even if its source lacks statistics.
+                                not_reordered[i].as_ref().filter(|_| {
+                                    all_data_based
+                                        || (self.use_cost_model
+                                            && left_rows <= 1
+                                            && estimates[i].is_data_based)
+                                }),
+                                input_types,
+                                ForLoopInput::new(&output_types, Some(&output)),
+                            )
+                            .map(|plan| {
+                                let estimate = estimate(&plan, &output_types, self.statistics);
+                                (plan, estimate)
+                            });
+                        (i, bound)
+                    })
+                    .collect::<Vec<_>>();
+                // Under FILTER the greedy plan may reach a whole star through
+                // a single high fan-out lookup. Let the next iteration start
+                // that star independently and join the two branches by hash.
+                if !self.use_cost_model
+                    && left_estimate.is_data_based
+                    && let [(id, Some((_, lookup)))] = candidates.as_slice()
+                    && lookup.is_data_based
+                    && lookup.rows > 1
+                    && let QueryExpression::QuadPattern {
+                        subject: TermPattern::Variable(subject),
+                        ..
+                    } = &to_reorder[*id]
+                    && output_types.get(subject) == VariableType::UNDEF
+                    && (JoinOrderSearch {
+                        reorderer: self,
+                        operands: to_reorder,
+                        originals: not_reordered,
+                        types: &to_reorder_types,
+                        estimates: &estimates,
+                        input_types,
+                    })
+                    .prefer_star_scan(
+                        subject,
+                        *id,
+                        &not_yet_reordered_ids,
+                        left_rows,
+                        *lookup,
+                    )
+                {
+                    break;
+                }
+                // Compare candidates in the same units. Missing estimates for either
+                // an unbound scan or a bound lookup require the legacy heuristic.
+                let use_cost_model = self.use_cost_model
+                    && left_estimate.is_data_based
+                    && candidates.iter().all(|(i, bound)| {
+                        estimates[*i].is_data_based
+                            && bound
+                                .as_ref()
+                                .is_none_or(|(_, estimate)| estimate.is_data_based)
+                    });
+                let (next_id, _, bound_plan) = candidates
+                    .into_iter()
+                    .map(|(i, bound)| {
+                        let hash = estimates[i];
+                        if let Some((bound, bound_estimate)) = bound {
+                            let lookup_cost = || {
+                                hash.cheaper_for_loop(
+                                    left_rows,
+                                    matches!(output, QueryExpression::Values { .. }),
+                                    bound_estimate,
+                                )
+                            };
+                            if use_cost_model {
+                                if let Some(cost) = lookup_cost() {
+                                    return (i, cost, Some(bound));
+                                }
+                            } else if !needs_lookup_cost_check(&output, left_estimate, &bound)
+                                || lookup_cost().is_some()
+                            {
+                                // Even without a group count we can rule out costly
+                                // repeated scans. Still rank all candidates by rows.
+                                return (
+                                    i,
+                                    left_rows.saturating_mul(bound_estimate.rows),
+                                    Some(bound),
+                                );
+                            }
+                        }
+                        let cost = if use_cost_model {
+                            hash.hash_cost(left_rows)
+                        } else {
+                            hash_join_rows(
+                                left_rows,
+                                hash.rows,
+                                join_keys(&output_types, &to_reorder_types[i], input_types).count(),
+                            )
+                        };
+                        (i, cost, None)
+                    })
+                    .min_by_key(|(_, cost, _)| *cost)
+                    .unwrap();
+                not_yet_reordered_ids[next_id] = false;
+                let original = not_reordered[next_id].take();
+                output = match bound_plan {
+                    #[cfg(feature = "sep-0006")]
+                    Some(bound) => {
+                        let right = self.plan_for_loop_join_right(
+                            bound.into_owned(),
+                            original,
+                            input_types,
+                            ForLoopInput::new(&output_types, Some(&output)),
+                        );
+                        QueryExpression::lateral(output, right)
+                    }
+                    _ => {
+                        let next = self.plan_join_operand(
+                            to_reorder[next_id].clone(),
+                            original,
+                            input_types,
+                        );
+                        let next_rows = estimate(&next, input_types, self.statistics).rows;
+                        hash_join(
+                            output,
+                            left_rows,
+                            next,
+                            next_rows,
+                            join_key_variables(
+                                &output_types,
+                                &to_reorder_types[next_id],
+                                input_types,
+                            ),
+                        )
+                    }
+                };
+                output_types.intersect_with(to_reorder_types[next_id].clone());
+            }
+            output_cartesian_product_joins.push(output);
+        }
+        output_cartesian_product_joins
+            .into_iter()
+            .reduce(|left, right| {
+                let keys = join_key_variables(
+                    &infer_query_expression_types(&left, input_types.clone()),
+                    &infer_query_expression_types(&right, input_types.clone()),
+                    input_types,
+                );
+                let left_rows = estimate(&left, input_types, self.statistics).rows;
+                let right_rows = estimate(&right, input_types, self.statistics).rows;
+                hash_join(left, left_rows, right, right_rows, keys)
+            })
+            .unwrap()
+    }
+
+    // Reordering every prefix of a long join repeatedly visits the same
+    // subplans and reconstructs a linear-depth tree. Use the same planner
+    // on bounded groups, then combine the results in balanced levels.
+    fn plan_flat_group(
+        &self,
+        operands: &[QueryExpression],
+        originals: &mut [Option<QueryExpression>],
+        input: &VariableTypes,
+    ) -> QueryExpression {
+        let mut level = Vec::with_capacity(operands.len().div_ceil(JOIN_BATCH));
+        for (chunk, sources) in operands
+            .chunks(JOIN_BATCH)
+            .zip(originals.chunks_mut(JOIN_BATCH))
+        {
+            let plan = self.plan_join_batch(chunk, sources, input);
+            let types = infer_query_expression_types(&plan, input.clone());
+            let cost = estimate(&plan, input, self.statistics);
+            level.push((plan, types, cost));
+        }
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut items = level.into_iter();
+            while let Some((left, mut types, cost)) = items.next() {
+                if let Some((right, right_types, other)) = items.next() {
+                    let keys = join_key_variables(&types, &right_types, input);
+                    let joined = cost.hash_join(other, keys.len());
+                    types.intersect_with(right_types);
+                    next.push((
+                        hash_join(left, cost.rows, right, other.rows, keys),
+                        types,
+                        joined,
+                    ));
+                } else {
+                    next.push((left, types, cost));
+                }
+            }
+            level = next;
+        }
+        level.pop().unwrap().0
     }
 
     fn plan_join_operand(
@@ -2287,6 +2356,7 @@ fn is_fit_for_for_loop_join(
                     entry,
                 )
         }
+        QueryExpression::ExtendSequence { .. } => false,
         QueryExpression::Extend {
             inner,
             expression,
@@ -2358,6 +2428,7 @@ fn is_subquery_fit_for_for_loop_join(
         }
         #[cfg(feature = "sep-0006")]
         QueryExpression::Lateral { left, right } => check(left) && check(right),
+        QueryExpression::ExtendSequence { .. } => false,
         QueryExpression::Extend {
             inner, expression, ..
         }
@@ -2465,6 +2536,7 @@ fn has_for_loop_join_candidate(query_expression: &QueryExpression) -> bool {
         QueryExpression::Graph { inner, .. }
         | QueryExpression::Filter { inner, .. }
         | QueryExpression::Extend { inner, .. }
+        | QueryExpression::ExtendSequence { inner, .. }
         | QueryExpression::OrderBy { inner, .. }
         | QueryExpression::Distinct { inner }
         | QueryExpression::Reduced { inner }
@@ -2560,6 +2632,7 @@ fn binds_graph_node(
         | QueryExpression::Distinct { inner }
         | QueryExpression::Reduced { inner }
         | QueryExpression::Slice { inner, .. } => check(inner),
+        QueryExpression::ExtendSequence { .. } => false,
         QueryExpression::Extend {
             inner,
             variable: bound,
@@ -2809,7 +2882,8 @@ fn has_iri_lookup(pattern: &QueryExpression, variable: &Variable) -> bool {
                 pending.extend([left.as_ref(), right.as_ref()])
             }
             QueryExpression::LeftJoin { left, .. } => pending.push(left),
-            QueryExpression::Extend { inner, .. } => pending.push(inner),
+            QueryExpression::Extend { inner, .. }
+            | QueryExpression::ExtendSequence { inner, .. } => pending.push(inner),
             QueryExpression::Graph { inner, graph_name } => {
                 if matches!(graph_name, NamedNodePattern::Variable(v) if v == variable) {
                     return true;
@@ -2895,6 +2969,11 @@ fn join_keys<'a>(
     right: &'a VariableTypes,
     input_types: &'a VariableTypes,
 ) -> impl Iterator<Item = &'a Variable> {
+    let (left, right) = if left.variable_count() <= right.variable_count() {
+        (left, right)
+    } else {
+        (right, left)
+    };
     left.iter()
         .filter(|(variable, left_type)| {
             !left_type.undef && !right.get(variable).undef && input_types.get(variable).undef
@@ -3239,9 +3318,9 @@ fn estimate_plan<const HEURISTIC_ROWS_ONLY: bool>(
         QueryExpression::Project { inner, variables } => {
             child(inner, &input_types.restricted_to(variables))
         }
-        QueryExpression::Extend { inner, .. } | QueryExpression::OrderBy { inner, .. } => {
-            child(inner, input_types)
-        }
+        QueryExpression::Extend { inner, .. }
+        | QueryExpression::ExtendSequence { inner, .. }
+        | QueryExpression::OrderBy { inner, .. } => child(inner, input_types),
         QueryExpression::Service { inner, .. } => {
             estimate_plan::<HEURISTIC_ROWS_ONLY>(inner, input_types, &NoStatistics, None)
         }

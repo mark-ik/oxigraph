@@ -75,6 +75,20 @@ impl SparqlEvaluator {
         Self::default()
     }
 
+    /// Sets the nested syntax limit on queries and updates.
+    #[inline]
+    pub fn with_max_nesting(mut self, limit: usize) -> Self {
+        self.parser = self.parser.with_max_nesting(limit);
+        self
+    }
+
+    /// Sets the depth limit on ungrouped operator chains.
+    #[inline]
+    pub fn with_max_depth(mut self, limit: usize) -> Self {
+        self.parser = self.parser.with_max_depth(limit);
+        self
+    }
+
     /// Provides an IRI that could be used to resolve the operation relative IRIs.
     ///
     /// ```

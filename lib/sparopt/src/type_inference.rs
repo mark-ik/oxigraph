@@ -68,6 +68,16 @@ pub fn infer_query_expression_types(
                 a
             })
             .unwrap_or_default(),
+        QueryExpression::ExtendSequence { inner, bindings } => {
+            let mut types = infer_query_expression_types(inner, types);
+            for (variable, expression) in bindings {
+                types.intersect_variable_with(
+                    variable.clone(),
+                    infer_expression_type(expression, &types),
+                );
+            }
+            types
+        }
         QueryExpression::Extend {
             inner,
             variable,
@@ -385,6 +395,10 @@ pub struct VariableTypes {
 }
 
 impl VariableTypes {
+    pub(crate) fn variable_count(&self) -> usize {
+        self.inner.len()
+    }
+
     pub fn get(&self, variable: &Variable) -> VariableType {
         self.inner
             .get(variable)

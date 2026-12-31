@@ -477,6 +477,11 @@ pub enum QueryExpression {
         variable: Variable,
         expression: Expression,
     },
+    /// Consecutive BINDs, evaluated in order over each solution.
+    ExtendSequence {
+        inner: Box<Self>,
+        bindings: Vec<(Variable, Expression)>,
+    },
     /// [Minus](https://www.w3.org/TR/sparql11-query/#defn_algMinus).
     Minus {
         left: Box<Self>,
@@ -854,6 +859,13 @@ impl QueryExpression {
                 left.lookup_used_variables(callback);
                 right.lookup_used_variables(callback);
             }
+            Self::ExtendSequence { inner, bindings } => {
+                for (variable, expression) in bindings.iter().rev() {
+                    callback(variable);
+                    expression.lookup_used_variables(callback);
+                }
+                inner.lookup_used_variables(callback);
+            }
             Self::Extend {
                 inner,
                 variable,
@@ -889,23 +901,49 @@ impl QueryExpression {
     }
 }
 
-impl From<&AlQueryExpression> for QueryExpression {
-    fn from(query_expression: &AlQueryExpression) -> Self {
-        match query_expression {
-            AlQueryExpression::Bgp { patterns } => patterns
+// Keep the depth of a flat BGP bounded even before optimization, or
+// when optimization is disabled. Each level preserves the original order.
+pub(crate) const JOIN_BATCH: usize = 32;
+
+fn basic_graph_pattern(patterns: &[TriplePattern]) -> QueryExpression {
+    let join = |a, b| QueryExpression::Join {
+        left: Box::new(a),
+        right: Box::new(b),
+        algorithm: JoinAlgorithm::default(),
+    };
+    let mut level: Vec<_> = patterns
+        .chunks(JOIN_BATCH)
+        .filter_map(|chunk| {
+            chunk
                 .iter()
-                .map(|pattern| Self::QuadPattern {
+                .map(|pattern| QueryExpression::QuadPattern {
                     subject: pattern.subject.clone(),
                     predicate: pattern.predicate.clone(),
                     object: pattern.object.clone(),
                     graph_name: None,
                 })
-                .reduce(|a, b| Self::Join {
-                    left: Box::new(a),
-                    right: Box::new(b),
-                    algorithm: JoinAlgorithm::default(),
-                })
-                .unwrap_or_else(Self::empty_singleton),
+                .reduce(join)
+        })
+        .collect();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut items = level.into_iter();
+        while let Some(left) = items.next() {
+            next.push(if let Some(right) = items.next() {
+                join(left, right)
+            } else {
+                left
+            });
+        }
+        level = next;
+    }
+    level.pop().unwrap_or_else(QueryExpression::empty_singleton)
+}
+
+impl From<&AlQueryExpression> for QueryExpression {
+    fn from(query_expression: &AlQueryExpression) -> Self {
+        match query_expression {
+            AlQueryExpression::Bgp { patterns } => basic_graph_pattern(patterns),
             AlQueryExpression::Path {
                 subject,
                 path,
@@ -946,15 +984,35 @@ impl From<&AlQueryExpression> for QueryExpression {
                 graph_name: name.clone(),
                 inner: Box::new((&**inner).into()),
             },
-            AlQueryExpression::Extend {
-                inner,
-                expression,
-                variable,
-            } => Self::Extend {
-                inner: Box::new((&**inner).into()),
-                expression: expression.into(),
-                variable: variable.clone(),
-            },
+            AlQueryExpression::Extend { .. } => {
+                let mut pattern = query_expression;
+                let mut bindings = Vec::new();
+                while let AlQueryExpression::Extend {
+                    inner,
+                    variable,
+                    expression,
+                } = pattern
+                {
+                    bindings.push((variable.clone(), Expression::from(expression)));
+                    pattern = inner;
+                }
+                bindings.reverse();
+                let inner = Self::from(pattern);
+                if bindings.len() > JOIN_BATCH {
+                    Self::ExtendSequence {
+                        inner: Box::new(inner),
+                        bindings,
+                    }
+                } else {
+                    bindings
+                        .into_iter()
+                        .fold(inner, |inner, (variable, expression)| Self::Extend {
+                            inner: Box::new(inner),
+                            variable,
+                            expression,
+                        })
+                }
+            }
             AlQueryExpression::Minus { left, right } => Self::Minus {
                 left: Box::new((&**left).into()),
                 right: Box::new((&**right).into()),
@@ -1114,6 +1172,14 @@ impl From<&QueryExpression> for AlQueryExpression {
                     variables: Vec::new(),
                     bindings: Vec::new(),
                 }),
+            QueryExpression::ExtendSequence { inner, bindings } => bindings.iter().fold(
+                Self::from(inner.as_ref()),
+                |inner, (variable, expression)| Self::Extend {
+                    inner: Box::new(inner),
+                    variable: variable.clone(),
+                    expression: expression.into(),
+                },
+            ),
             QueryExpression::Extend {
                 inner,
                 expression,
