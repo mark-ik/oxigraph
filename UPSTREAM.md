@@ -5,7 +5,7 @@
 `mark-ik/0.6` starts at upstream [b3b209d7](https://github.com/oxigraph/oxigraph/commit/b3b209d73d7d600cc34ec31e77933054c92fb540).
 This is a migration candidate, not the published family dependency.
 `mark-ik/0.5` remains available with its own history and patch ledger.
-Mere's standards and scale plan S12, D33 to D73 governs the migration.
+Mere's standards and scale plan S12, D33 to D74 governs the migration.
 
 ## Differences
 
@@ -36,6 +36,7 @@ part of it.
 | 046566f5 | Local query limits and execution | Check lexical nesting and operator chains before recursion. Plan long basic joins in balanced batches and evaluate flat filters and dependent BIND runs without a recursive frame per operation. Retire on native and Wasm parity through cleanup. |
 | 3cede022 | Local algebra guard | Balance associative joins, UNION and conditions. Keep ordered OPTIONAL, MINUS and mixed dependencies inside the recursive depth budget without reassociating them. Retire when both planning modes handle the boundary safely. |
 | 3351006f | 0.5 line 832346c2 and 035b0ae3, adapted for 0.6 | Share self-checking cancellation across clones, stop ASK on cancellation and propagate errors through OFFSET. Keep 64-bit slice counters on Wasm. Upstream already covers the EXISTS controls. Retire with equivalent behavior. |
+| 6588f39a | Local flat sequence limit | Count flat patterns, bindings, alternatives and filters at their own scope. Default to 4,096, separately from nesting and algebra depth. Retire with equivalent configurable controls for queries and updates. |
 
 ## Moving the fork
 
