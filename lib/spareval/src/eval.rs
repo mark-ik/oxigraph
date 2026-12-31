@@ -60,10 +60,11 @@ struct EvalDataset<'a, D: QueryableDataset<'a>> {
 
 impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
     fn new(
-        dataset: D,
+        mut dataset: D,
         specification: QueryDatasetSpecification,
         cancellation_token: CancellationToken,
     ) -> Result<Self, QueryEvaluationError> {
+        dataset.set_cancellation_token(cancellation_token.clone());
         let specification = EncodedDatasetSpec {
             default: specification
                 .default
@@ -1744,6 +1745,9 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     Ok(tuple) => tuple,
                     Err(error) => return Box::new(once(Err(error))),
                 };
+                if let Err(error) = dataset.cancellation_token.ensure_alive() {
+                    return Box::new(once(Err(error)));
+                }
                 // TODO avoid copy for key?
                 let key = key_variables
                     .iter()
@@ -1775,7 +1779,9 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                         for (accumulator, variable) in
                             accumulators.into_iter().zip(&accumulator_variables)
                         {
-                            if let Some(value) = accumulator.finish() {
+                            let value = accumulator.finish();
+                            dataset.cancellation_token.ensure_alive()?;
+                            if let Some(value) = value {
                                 result.set(*variable, dataset.internalize_expression_term(value)?);
                             }
                         }
@@ -1924,10 +1930,16 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     } else if *name == sparql::AGG_AVG {
                         Box::new(|| Box::new(AvgAccumulator::default()))
                     } else if *name == sparql::AGG_GROUP_CONCAT {
-                        let separator =
-                            Rc::from(scalarvals.get("separator").map_or(" ", OxString::as_str));
+                        let separator = scalarvals
+                            .get("separator")
+                            .cloned()
+                            .unwrap_or_else(|| OxString::new(" "));
+                        let token = self.dataset.cancellation_token.clone();
                         Box::new(move || {
-                            Box::new(GroupConcatAccumulator::new(Rc::clone(&separator)))
+                            Box::new(GroupConcatAccumulator::new(
+                                separator.clone(),
+                                token.clone(),
+                            ))
                         })
                     } else {
                         return Err(QueryEvaluationError::UnsupportedFunction(name.clone()));
@@ -2247,17 +2259,25 @@ fn decode_bindings<'a, D: QueryableDataset<'a>>(
     variables: Arc<[Variable]>,
 ) -> QuerySolutionIter<'a> {
     let tuple_size = variables.len();
-    QuerySolutionIter::from_tuples(
+    QuerySolutionIter::from_cells(
         variables,
-        iter.map(move |values| {
+        dataset.cancellation_token.clone(),
+        Box::new(iter.map(move |values| {
             let mut result = vec![None; tuple_size];
             for (i, value) in values?.into_iter().enumerate() {
                 if let Some(term) = value {
-                    result[i] = Some(dataset.externalize_term(term)?)
+                    dataset.cancellation_token.ensure_alive()?;
+                    result[i] = Some(
+                        dataset
+                            .dataset
+                            .externalize_solution_term(term)
+                            .map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))?,
+                    );
                 }
             }
+            dataset.cancellation_token.ensure_alive()?;
             Ok(result)
-        }),
+        })),
     )
 }
 
@@ -2545,48 +2565,80 @@ impl AggregateFunctionAccumulator for MaxAccumulator {
 }
 
 struct GroupConcatAccumulator {
-    concat: Option<String>,
-    is_continue: bool,
-    separator: Rc<str>,
+    blocks: Vec<String>,
+    valid: bool,
+    separator: OxString,
+    token: CancellationToken,
 }
 
 impl GroupConcatAccumulator {
-    fn new(separator: Rc<str>) -> Self {
+    fn new(separator: OxString, token: CancellationToken) -> Self {
         Self {
-            concat: Some(String::new()),
-            is_continue: false,
+            blocks: Vec::new(),
+            valid: true,
             separator,
+            token,
+        }
+    }
+
+    fn append(&mut self, mut text: &str) {
+        while !text.is_empty() {
+            if self.token.ensure_alive().is_err() {
+                self.valid = false;
+                return;
+            }
+            let Some(block) = self.blocks.last_mut() else {
+                return;
+            };
+            let n = text.floor_char_boundary(crate::text::BLOCK - block.len());
+            if n == 0 {
+                self.blocks.push(String::new());
+                continue;
+            }
+            block.push_str(&text[..n]);
+            text = &text[n..];
         }
     }
 }
 
 impl AggregateFunctionAccumulator for GroupConcatAccumulator {
     fn accumulate(&mut self, element: ExpressionTerm) {
-        let Some(concat) = self.concat.as_mut() else {
+        if !self.valid {
             return;
-        };
+        }
         let value = match element {
             ExpressionTerm::StringLiteral(value) => value,
             ExpressionTerm::LangStringLiteral { value, .. } => value,
             #[cfg(feature = "sparql-12")]
             ExpressionTerm::DirLangStringLiteral { value, .. } => value,
             _ => {
-                self.concat = None;
+                self.valid = false;
                 return;
             }
         };
-        if self.is_continue {
-            concat.push_str(&self.separator);
+        if self.blocks.is_empty() {
+            self.blocks.push(String::new());
         } else {
-            self.is_continue = true;
+            self.append(&self.separator.clone());
         }
-        concat.push_str(&value);
+        self.append(&value);
     }
 
     fn finish(&mut self) -> Option<ExpressionTerm> {
-        self.concat
-            .take()
-            .map(|result| ExpressionTerm::StringLiteral(result.into()))
+        if !self.valid {
+            return None;
+        }
+        let result = if self.blocks.len() <= 1 {
+            self.blocks.pop().unwrap_or_default()
+        } else {
+            let mut result = crate::text::buffer(self.blocks.iter().map(String::len).sum());
+            for block in &self.blocks {
+                self.token.ensure_alive().ok()?;
+                result.push_str(block);
+            }
+            result
+        };
+        Some(ExpressionTerm::StringLiteral(result.into()))
     }
 }
 

@@ -118,6 +118,18 @@ pub trait QueryableDataset<'a>: Sized + 'a {
     /// Builds a [`Term`] from an internal term
     fn externalize_term(&self, term: Self::InternalTerm) -> Result<Term, Self::Error>;
 
+    /// Installs the current evaluation's token before reading the dataset.
+    fn set_cancellation_token(&mut self, _token: crate::CancellationToken) {}
+
+    /// Decodes a confirmed result binding. Dictionaries may share the
+    /// backing storage of a simple string literal with the consumer.
+    fn externalize_solution_term(
+        &self,
+        term: Self::InternalTerm,
+    ) -> Result<crate::SolutionCell, Self::Error> {
+        self.externalize_term(term).map(crate::SolutionCell::Term)
+    }
+
     // Optional methods that can be overridden for better performances
 
     /// Builds an [`ExpressionTerm`] from an internal term

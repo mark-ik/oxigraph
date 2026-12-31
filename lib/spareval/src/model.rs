@@ -59,6 +59,22 @@ impl<'a> From<SliceQueryResultsParserOutput<'a>> for QueryResults<'a> {
     }
 }
 
+/// A confirmed binding. Shared text denotes a simple string literal, never an IRI.
+#[derive(Clone, Debug)]
+pub enum SolutionCell {
+    Term(Term),
+    // Arc<str> would require another uninterruptible copy of the dictionary entry.
+    #[expect(clippy::rc_buffer)]
+    Text(Arc<String>),
+}
+
+type CellRow = Vec<Option<SolutionCell>>;
+type CellSource<'a> = Box<dyn Iterator<Item = Result<CellRow, QueryEvaluationError>> + 'a>;
+enum Source<'a> {
+    Ready(Box<dyn Iterator<Item = Result<QuerySolution, QueryEvaluationError>> + 'a>),
+    Shared(CellSource<'a>, crate::CancellationToken),
+}
+
 /// An iterator over [`QuerySolution`]s.
 ///
 /// ```
@@ -78,10 +94,39 @@ impl<'a> From<SliceQueryResultsParserOutput<'a>> for QueryResults<'a> {
 /// ```
 pub struct QuerySolutionIter<'a> {
     variables: Arc<[Variable]>,
-    iter: Box<dyn Iterator<Item = Result<QuerySolution, QueryEvaluationError>> + 'a>,
+    iter: Source<'a>,
 }
 
 impl<'a> QuerySolutionIter<'a> {
+    pub(crate) fn from_cells(
+        variables: Arc<[Variable]>,
+        token: crate::CancellationToken,
+        iter: CellSource<'a>,
+    ) -> Self {
+        Self {
+            variables,
+            iter: Source::Shared(iter, token),
+        }
+    }
+
+    /// Advances the same cursor as Iterator::next, retaining any shared text.
+    pub fn next_cells(
+        &mut self,
+    ) -> Option<Result<Vec<Option<SolutionCell>>, QueryEvaluationError>> {
+        match &mut self.iter {
+            Source::Shared(rows, _) => rows.next(),
+            Source::Ready(rows) => rows.next().map(|row| {
+                row.map(|r| {
+                    r.values()
+                        .iter()
+                        .cloned()
+                        .map(|c| c.map(SolutionCell::Term))
+                        .collect()
+                })
+            }),
+        }
+    }
+
     /// Construct a new iterator of solutions from an ordered list of solution variables and an iterator of solutions
     pub fn new(
         variables: Arc<[Variable]>,
@@ -89,7 +134,7 @@ impl<'a> QuerySolutionIter<'a> {
     ) -> Self {
         Self {
             variables,
-            iter: Box::new(iter.into_iter()),
+            iter: Source::Ready(Box::new(iter.into_iter())),
         }
     }
 
@@ -139,12 +184,42 @@ impl Iterator for QuerySolutionIter<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.iter.next()
+        match &mut self.iter {
+            Source::Ready(rows) => rows.next(),
+            Source::Shared(rows, token) => rows.next().map(|row| {
+                let mut values = Vec::with_capacity(self.variables.len());
+                for cell in row? {
+                    values.push(match cell {
+                        None => None,
+                        Some(SolutionCell::Term(t)) => Some(t),
+                        Some(SolutionCell::Text(text)) => {
+                            let mut value = crate::text::buffer(text.len());
+                            let mut tail = text.as_str();
+                            while !tail.is_empty() {
+                                token.ensure_alive()?;
+                                let n = tail.floor_char_boundary(crate::text::BLOCK);
+                                value.push_str(&tail[..n]);
+                                tail = &tail[n..];
+                            }
+                            token.ensure_alive()?;
+                            Some(oxrdf::Literal::from(value).into())
+                        }
+                    });
+                }
+                Ok(QuerySolution::new_unchecked(
+                    Arc::clone(&self.variables),
+                    values,
+                ))
+            }),
+        }
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.iter.size_hint()
+        match &self.iter {
+            Source::Ready(r) => r.size_hint(),
+            Source::Shared(r, _) => r.size_hint(),
+        }
     }
 }
 
@@ -153,9 +228,9 @@ impl<'a, R: Read + 'a> From<ReaderSolutionsParser<R>> for QuerySolutionIter<'a> 
     fn from(parser: ReaderSolutionsParser<R>) -> Self {
         Self {
             variables: parser.variables().into(),
-            iter: Box::new(
+            iter: Source::Ready(Box::new(
                 parser.map(|r| r.map_err(|e| QueryEvaluationError::Unexpected(e.into()))),
-            ),
+            )),
         }
     }
 }
@@ -165,9 +240,9 @@ impl<'a> From<SliceSolutionsParser<'a>> for QuerySolutionIter<'a> {
     fn from(parser: SliceSolutionsParser<'a>) -> Self {
         Self {
             variables: parser.variables().into(),
-            iter: Box::new(
+            iter: Source::Ready(Box::new(
                 parser.map(|r| r.map_err(|e| QueryEvaluationError::Unexpected(e.into()))),
-            ),
+            )),
         }
     }
 }

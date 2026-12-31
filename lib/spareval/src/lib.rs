@@ -11,6 +11,7 @@ mod expression;
 mod model;
 mod service;
 mod statistics;
+mod text;
 mod update;
 
 #[cfg(feature = "sparql-12")]
@@ -23,7 +24,9 @@ use crate::expression::{
     BlankNodeScope, CustomFunction, CustomFunctionRegistry, ExpressionEvaluatorContext,
     build_expression_evaluator,
 };
-pub use crate::model::{QueryResults, QuerySolution, QuerySolutionIter, QueryTripleIter};
+pub use crate::model::{
+    QueryResults, QuerySolution, QuerySolutionIter, QueryTripleIter, SolutionCell,
+};
 use crate::service::ServiceHandlerRegistry;
 pub use crate::service::{DefaultServiceHandler, ServiceHandler};
 use crate::statistics::QueryDatasetStatistics;
