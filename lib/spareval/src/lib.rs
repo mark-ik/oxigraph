@@ -369,6 +369,16 @@ impl QueryEvaluator {
         self.custom_aggregate_functions.keys()
     }
 
+    // Normalization may replace equality with sameTerm, a variable alias
+    // or a constant. None of these is valid for an overridden comparison.
+    fn can_optimize(&self) -> bool {
+        use spargebra::vocab::sparql;
+        !self.without_optimizations
+            && ![sparql::EQUALS, sparql::NOT_EQUALS, sparql::SAME_TERM]
+                .iter()
+                .any(|function| self.custom_functions.contains_key(function))
+    }
+
     /// Disables query optimizations and runs the query as it is.
     #[inline]
     #[must_use]
@@ -796,7 +806,7 @@ impl PreparedQuery<'_> {
             Query::Describe(query) => &query.pattern,
         };
         let mut pattern = QueryExpression::from(expression);
-        if !self.evaluator.without_optimizations {
+        if self.evaluator.can_optimize() {
             pattern = Optimizer::optimize_with_graph_functions(
                 pattern,
                 &QueryDatasetStatistics::new(&dataset, &self.dataset),
@@ -921,7 +931,7 @@ impl<'a> PreparedDeleteInsertUpdate<'a> {
         dataset: impl QueryableDataset<'b>,
     ) -> Result<DeleteInsertIter<'b, 'a>, QueryEvaluationError> {
         let mut pattern = QueryExpression::from(&*self.operation.pattern);
-        if !self.evaluator.without_optimizations {
+        if self.evaluator.can_optimize() {
             pattern = Optimizer::optimize_with_graph_functions(
                 pattern,
                 &QueryDatasetStatistics::new(&dataset, &self.dataset),
@@ -946,7 +956,7 @@ impl<'a> PreparedDeleteInsertUpdate<'a> {
             solutions?,
             &self.operation.delete,
             &self.operation.insert,
-            self.evaluator.without_optimizations,
+            !self.evaluator.can_optimize(),
         ))
     }
 }

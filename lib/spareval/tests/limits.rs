@@ -148,16 +148,7 @@ fn a_query_ends_wherever_it_is_cancelled() {
 #[test]
 fn the_cancellation_is_checked_for_each_value() {
     let dataset = people();
-    for (pattern, checks_for_one) in [
-        // 100 people have the age 1, and none of them fulfils the other condition
-        (
-            "FILTER(EXISTS { ?c <age> ?d FILTER(?d = ?b && ?c = ?d) })",
-            100,
-        ),
-        // Nothing is read
-        #[cfg(feature = "sep-0006")]
-        ("LATERAL { ?c <age> ?d FILTER(?d = ?b / 0) }", 1),
-    ] {
+    let verify = |pattern: &str, checks_for_one: usize| {
         let checks = |times: usize| {
             let (evaluator, checks) = cancelled_at(usize::MAX);
             let values = "1 ".repeat(times);
@@ -166,7 +157,15 @@ fn the_cancellation_is_checked_for_each_value() {
             checks.load(Ordering::Relaxed)
         };
         assert!(checks(20) >= checks(10) + 10 * checks_for_one, "{pattern}");
-    }
+    };
+    // 100 people have the age 1, and none of them fulfils the other condition.
+    verify(
+        "FILTER(EXISTS { ?c <age> ?d FILTER(?d = ?b && ?c = ?d) })",
+        100,
+    );
+    // Nothing is read.
+    #[cfg(feature = "sep-0006")]
+    verify("LATERAL { ?c <age> ?d FILTER(?d = ?b / 0) }", 1);
 }
 
 #[test]

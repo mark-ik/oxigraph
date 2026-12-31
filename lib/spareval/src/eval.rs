@@ -1,4 +1,5 @@
 mod counting;
+mod probe;
 
 use crate::aggregate::{self, Accumulator, AggregateBuilder};
 #[cfg(feature = "sparql-12")]
@@ -744,6 +745,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         Rc<EvalNodeWithStats>,
     ) {
         let mut stat_children = Vec::new();
+        let mut lookup = None;
         let evaluator = match query_expression {
             QueryExpression::Values {
                 variables,
@@ -782,9 +784,13 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 &mut stat_children,
             ),
             #[cfg(feature = "sep-0006")]
-            QueryExpression::Lateral { left, right } => {
-                self.lateral_evaluator(left, right, encoded_variables, &mut stat_children)
-            }
+            QueryExpression::Lateral { left, right } => self.lateral_evaluator(
+                left,
+                right,
+                encoded_variables,
+                &mut stat_children,
+                &mut lookup,
+            ),
             QueryExpression::Minus {
                 left,
                 right,
@@ -809,9 +815,13 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                 encoded_variables,
                 &mut stat_children,
             ),
-            QueryExpression::Filter { inner, expression } => {
-                self.filter_evaluator(inner, expression, encoded_variables, &mut stat_children)
-            }
+            QueryExpression::Filter { inner, expression } => self.filter_evaluator(
+                inner,
+                expression,
+                encoded_variables,
+                &mut stat_children,
+                &mut lookup,
+            ),
             QueryExpression::Union { inner } => {
                 self.union_evaluator(inner, encoded_variables, &mut stat_children)
             }
@@ -883,7 +893,10 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         let stats = Rc::new(EvalNodeWithStats {
             // Formatting recurses per IN item, so only when explaining.
             label: if self.explain {
-                let label = eval_node_label(query_expression);
+                let mut label = eval_node_label(query_expression);
+                if let Some(kind) = lookup {
+                    label = format!("{label} [{kind}]");
+                }
                 match query_expression {
                     QueryExpression::Join { left, right, .. }
                         if comparison.is_some_and(|expr| {
@@ -1408,11 +1421,19 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         right: &QueryExpression,
         encoded_variables: &mut Vec<Variable>,
         stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
+        lookup: &mut Option<&'static str>,
     ) -> Result<InternalTupleEvaluator<'a, D::InternalTerm>, QueryEvaluationError> {
         let (left, left_stats) = self.query_expression_evaluator(left, encoded_variables);
         stat_children.push(left_stats);
         let left = left?;
 
+        if let QueryExpression::Filter { inner, expression } = right
+            && let Some(probe) =
+                probe::compile(self, inner, expression, encoded_variables, stat_children)?
+        {
+            *lookup = Some("batched filter lookup");
+            return Ok(probe.batch(left));
+        }
         if let QueryExpression::LeftJoin {
             left: nested_left,
             right: nested_right,
@@ -1598,7 +1619,23 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         expression: &Expression,
         encoded_variables: &mut Vec<Variable>,
         stat_children: &mut Vec<Rc<EvalNodeWithStats>>,
+        lookup: &mut Option<&'static str>,
     ) -> Result<InternalTupleEvaluator<'a, D::InternalTerm>, QueryEvaluationError> {
+        if let Some(probe) =
+            probe::compile(self, inner, expression, encoded_variables, stat_children)?
+        {
+            *lookup = Some("filter lookup");
+            return Ok(Rc::new(move |from| probe.single(from)));
+        }
+        if let Some((source, target)) = probe::indexed_join(inner, expression)
+            && let Some(probe) =
+                probe::compile(self, target, expression, encoded_variables, stat_children)?
+        {
+            let (rows, stats) = self.query_expression_evaluator(source, encoded_variables);
+            stat_children.push(stats);
+            *lookup = Some("indexed join");
+            return Ok(probe.batch(rows?));
+        }
         let (child, child_stats) =
             self.first_solutions_evaluator(inner, encoded_variables, None, Some(expression));
         stat_children.push(child_stats);

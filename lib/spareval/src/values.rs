@@ -110,7 +110,8 @@ fn scalar(e: &Expression, functions: &CustomFunctionRegistry) -> bool {
             if *f == sparql::ADD
                 || *f == sparql::SUBTRACT
                 || *f == sparql::MULTIPLY
-                || *f == sparql::DIVIDE =>
+                || *f == sparql::DIVIDE
+                || *f == sparql::LCASE =>
         {
             !functions.contains_key(f) && args.iter().all(|arg| scalar(arg, functions))
         }
