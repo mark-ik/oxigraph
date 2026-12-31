@@ -483,12 +483,12 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         // we return true if we get any valid tuple, an error if we get an error and false otherwise
         let mut error = None;
         for solution in eval(from) {
-            if let Err(e) = solution {
-                // We keep the first error
-                error.get_or_insert(e);
-            } else {
-                // We have found a valid tuple
-                return (Ok(true), stats);
+            match solution {
+                Ok(_) => return (Ok(true), stats),
+                Err(e) if e.can_be_silent() => {
+                    error.get_or_insert(e);
+                }
+                Err(e) => return (Err(e), stats),
             }
         }
         (
@@ -1620,13 +1620,29 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         let (child, child_stats) = self.query_expression_evaluator(inner, encoded_variables);
         stat_children.push(child_stats);
         let mut child = child?;
-        #[expect(clippy::unwrap_in_result)]
-        let offset = offset.try_into().unwrap();
         if offset > 0 {
-            child = Rc::new(move |from| Box::new(child(from).skip(offset)));
+            child = Rc::new(move |from| {
+                // OFFSET counts solutions, not errors. Keep the full u64
+                // counter even on 32-bit Wasm.
+                let mut remaining = offset;
+                Box::new(child(from).filter(move |tuple| {
+                    if remaining == 0 || tuple.is_err() {
+                        return true;
+                    }
+                    remaining -= 1;
+                    false
+                }))
+            });
         }
-        if let Some(limit) = limit.map(|l| l.try_into().unwrap()) {
-            child = Rc::new(move |from| Box::new(child(from).take(limit)));
+        if let Some(limit) = limit {
+            child = Rc::new(move |from| {
+                let mut remaining = limit;
+                let mut results = child(from);
+                Box::new(std::iter::from_fn(move || {
+                    remaining = remaining.checked_sub(1)?;
+                    results.next()
+                }))
+            });
         }
         Ok(child)
     }
@@ -4365,13 +4381,31 @@ impl Timer {
 #[derive(Clone, Default)]
 pub struct CancellationToken {
     value: Arc<AtomicBool>,
+    check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl CancellationToken {
     #[inline]
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a token that cancels itself once `check` returns `true`, for example after a given time.
+    ///
+    /// The evaluator calls `check` frequently, so it should be fast.
+    ///
+    /// ```
+    /// use spareval::CancellationToken;
+    /// use std::time::{Duration, Instant};
+    ///
+    /// let end = Instant::now() + Duration::from_secs(60);
+    /// let token = CancellationToken::with_check(move || Instant::now() >= end);
+    /// assert!(!token.is_cancelled());
+    /// ```
+    pub fn with_check(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
-            value: Arc::new(AtomicBool::new(false)),
+            check: Some(Arc::new(check)),
+            ..Self::default()
         }
     }
 
@@ -4382,7 +4416,14 @@ impl CancellationToken {
 
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.value.load(atomic::Ordering::Relaxed)
+        if self.value.load(atomic::Ordering::Relaxed) {
+            return true;
+        }
+        let cancelled = self.check.as_ref().is_some_and(|check| check());
+        if cancelled {
+            self.cancel();
+        }
+        cancelled
     }
 
     pub(crate) fn ensure_alive(&self) -> Result<(), QueryEvaluationError> {
