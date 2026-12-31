@@ -41,3 +41,24 @@ fn signed_values_are_data_not_an_arithmetic_chain() {
     let chain = "SELECT ?x WHERE { VALUES ?x { -2 +3 } FILTER(?x+1+2+3+4 > 0) }";
     parser.parse_query(chain).unwrap_err();
 }
+
+#[test]
+fn non_associative_steps_count_toward_algebra_depth() {
+    for step in ["OPTIONAL { ?s ?p ?o } ", "MINUS { ?s ?p ?o } "] {
+        let parser = SparqlParser::new().with_max_depth(4);
+        let body = step.repeat(4);
+        parser.parse_query(&format!("ASK {{ {body} }}")).unwrap();
+        for deeper in [
+            format!("{body}{step}"),
+            format!("OPTIONAL {{ {body} }}"),
+            format!("{{ {body} }} {step}"),
+        ] {
+            parser
+                .parse_query(&format!("ASK {{ {deeper} }}"))
+                .unwrap_err();
+            parser
+                .parse_update(&format!("DELETE {{ ?s ?p ?o }} WHERE {{ {deeper} }}"))
+                .unwrap_err();
+        }
+    }
+}

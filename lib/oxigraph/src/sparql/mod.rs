@@ -82,7 +82,7 @@ impl SparqlEvaluator {
         self
     }
 
-    /// Sets the depth limit on ungrouped operator chains.
+    /// Sets the depth limit on recursive operator chains.
     #[inline]
     pub fn with_max_depth(mut self, limit: usize) -> Self {
         self.parser = self.parser.with_max_depth(limit);

@@ -36,6 +36,7 @@ pub struct AlgebraBuilder<'a> {
     base_iri: Option<Iri<OxString>>,
     prefixes: HashMap<OxString, Iri<OxString>>,
     custom_aggregate_functions: &'a HashSet<NamedNode>,
+    max_depth: usize,
     buffer: String,
     variable_allocator: FreshVariableAllocator<'a>,
     blank_node_allocator: FreshBlankNodeAllocator<'a>,
@@ -46,8 +47,10 @@ impl<'a> AlgebraBuilder<'a> {
         base_iri: Option<Iri<OxString>>,
         prefixes: HashMap<OxString, Iri<OxString>>,
         custom_aggregate_functions: &'a HashSet<NamedNode>,
+        max_depth: usize,
     ) -> Self {
         Self {
+            max_depth,
             base_iri,
             prefixes,
             custom_aggregate_functions,
@@ -311,11 +314,13 @@ impl<'a> AlgebraBuilder<'a> {
             ),
         };
 
-        let having_expression = solution_modifier
-            .having_clause
-            .into_iter()
-            .map(|e| self.build_expression(e, &mut aggregates))
-            .reduce(|a, b| Ok(Expression::And(Box::new(a?), Box::new(b?))));
+        let having_expression = combine_filters(
+            solution_modifier
+                .having_clause
+                .into_iter()
+                .map(|e| self.build_expression(e, &mut aggregates))
+                .collect::<Result<_, _>>()?,
+        );
 
         let order_expressions = solution_modifier
             .order_clause
@@ -401,7 +406,7 @@ impl<'a> AlgebraBuilder<'a> {
         // HAVING
         if let Some(expr) = having_expression {
             p = QueryExpression::Filter {
-                expr: expr?,
+                expr,
                 inner: Box::new(p),
             };
         }
@@ -656,10 +661,31 @@ impl<'a> AlgebraBuilder<'a> {
                 let mut g = QueryExpression::default();
                 let mut conditions = Vec::new();
                 let mut bind_scope = None;
+                let mut joins = Vec::new();
+                let mut steps = 0;
+                let group_span = elements.last().map(|item| item.span);
                 for element in elements {
                     if matches!(&element.inner, ast::GraphPatternElement::Triples(t) if t.is_empty())
                     {
                         continue;
+                    }
+                    // Flush associative joins before an operator whose left
+                    // input is the complete preceding group. Such steps must
+                    // stay in order. A consecutive BIND run is iterative.
+                    let ordered = match &element.inner {
+                        ast::GraphPatternElement::Optional(_)
+                        | ast::GraphPatternElement::Minus(_) => true,
+                        #[cfg(feature = "sep-0006")]
+                        ast::GraphPatternElement::Lateral(_) => true,
+                        ast::GraphPatternElement::Bind(..) => bind_scope.is_none(),
+                        _ => false,
+                    };
+                    if ordered {
+                        steps += 1;
+                        if steps > self.max_depth {
+                            return Err(depth_error(element.span, self.max_depth));
+                        }
+                        g = combine_joins(g, take(&mut joins));
                     }
                     if !matches!(
                         element.inner,
@@ -693,16 +719,17 @@ impl<'a> AlgebraBuilder<'a> {
                             g = QueryExpression::LeftJoin {
                                 left: Box::new(g),
                                 right: Box::new(self.build_graph_pattern(p)?),
-                                expression: filters
-                                    .into_iter()
-                                    .map(|expr| {
-                                        self.build_expression_without_aggregates(
-                                            expr,
-                                            "Aggregation functions cannot be used in FILTER",
-                                        )
-                                    })
-                                    .reduce(|l, r| Ok(Expression::And(Box::new(l?), Box::new(r?))))
-                                    .transpose()?,
+                                expression: combine_filters(
+                                    filters
+                                        .into_iter()
+                                        .map(|expr| {
+                                            self.build_expression_without_aggregates(
+                                                expr,
+                                                "Aggregation functions cannot be used in FILTER",
+                                            )
+                                        })
+                                        .collect::<Result<_, _>>()?,
+                                ),
                             }
                         }
                         ast::GraphPatternElement::Minus(p) => {
@@ -783,73 +810,56 @@ impl<'a> AlgebraBuilder<'a> {
                                         object,
                                     } => {
                                         if !bgp.is_empty() {
-                                            g = new_join(
-                                                g,
-                                                QueryExpression::Bgp {
-                                                    patterns: take(&mut bgp),
-                                                },
-                                            );
+                                            joins.push(QueryExpression::Bgp {
+                                                patterns: take(&mut bgp),
+                                            });
                                         }
-                                        g = new_join(
-                                            g,
-                                            QueryExpression::Path {
-                                                subject,
-                                                path,
-                                                object,
-                                            },
-                                        );
+                                        joins.push(QueryExpression::Path {
+                                            subject,
+                                            path,
+                                            object,
+                                        });
                                     }
                                 }
                             }
                             if !bgp.is_empty() {
-                                g = new_join(
-                                    g,
-                                    QueryExpression::Bgp {
-                                        patterns: take(&mut bgp),
-                                    },
-                                );
+                                joins.push(QueryExpression::Bgp {
+                                    patterns: take(&mut bgp),
+                                });
                             }
                         }
                         ast::GraphPatternElement::Union(elements) => {
-                            g = new_join(
-                                g,
-                                elements
-                                    .into_iter()
-                                    .map(|e| self.build_graph_pattern(e))
-                                    .reduce(|l, r| {
-                                        Ok(QueryExpression::Union {
-                                            left: Box::new(l?),
-                                            right: Box::new(r?),
-                                        })
-                                    })
-                                    .unwrap_or_else(|| Ok(QueryExpression::default()))?,
+                            joins.push(
+                                combine_flat(
+                                    elements
+                                        .into_iter()
+                                        .map(|e| self.build_graph_pattern(e))
+                                        .collect::<Result<_, _>>()?,
+                                    |l, r| QueryExpression::Union {
+                                        left: Box::new(l),
+                                        right: Box::new(r),
+                                    },
+                                )
+                                .unwrap_or_default(),
                             );
                         }
                         ast::GraphPatternElement::Values(values) => {
-                            g = new_join(g, self.build_values_clause(values)?);
+                            joins.push(self.build_values_clause(values)?);
                         }
                         ast::GraphPatternElement::Service {
                             silent,
                             name,
                             pattern,
-                        } => {
-                            g = new_join(
-                                g,
-                                QueryExpression::Service {
-                                    name: self.build_named_node_pattern(name)?,
-                                    inner: Box::new(self.build_graph_pattern(*pattern)?),
-                                    silent,
-                                },
-                            )
-                        }
+                        } => joins.push(QueryExpression::Service {
+                            name: self.build_named_node_pattern(name)?,
+                            inner: Box::new(self.build_graph_pattern(*pattern)?),
+                            silent,
+                        }),
                         ast::GraphPatternElement::Graph { name, pattern } => {
-                            g = new_join(
-                                g,
-                                QueryExpression::Graph {
-                                    name: self.build_named_node_pattern(name)?,
-                                    inner: Box::new(self.build_graph_pattern(*pattern)?),
-                                },
-                            )
+                            joins.push(QueryExpression::Graph {
+                                name: self.build_named_node_pattern(name)?,
+                                inner: Box::new(self.build_graph_pattern(*pattern)?),
+                            })
                         }
                         #[cfg(feature = "sep-0006")]
                         ast::GraphPatternElement::Lateral(p) => {
@@ -878,6 +888,12 @@ impl<'a> AlgebraBuilder<'a> {
                     }
                 }
 
+                let g = combine_joins(g, joins);
+                if let Some(span) = group_span
+                    && exceeds_depth(&g, self.max_depth)
+                {
+                    return Err(depth_error(span, self.max_depth));
+                }
                 if let Some(expr) = combine_filters(conditions) {
                     QueryExpression::Filter {
                         expr,
@@ -1829,7 +1845,7 @@ impl<'a> AlgebraBuilder<'a> {
                 ast::Update1::DeleteWhere { pattern } => {
                     let delete = self.build_ground_quad_patterns(pattern)?;
 
-                    let mut graph_pattern = QueryExpression::default();
+                    let mut graphs = Vec::new();
                     for quads in delete.chunk_by(|a, b| a.graph_name == b.graph_name) {
                         let bgp = QueryExpression::Bgp {
                             patterns: quads
@@ -1852,7 +1868,7 @@ impl<'a> AlgebraBuilder<'a> {
                             },
                             GraphNamePattern::DefaultGraph => bgp,
                         };
-                        graph_pattern = new_join(graph_pattern, graph);
+                        graphs.push(graph);
                     }
 
                     DeleteInsertOperation {
@@ -1860,7 +1876,7 @@ impl<'a> AlgebraBuilder<'a> {
                         delete,
                         insert: Vec::new(),
                         using: None,
-                        pattern: Box::new(graph_pattern),
+                        pattern: Box::new(combine_flat(graphs, new_join).unwrap_or_default()),
                     }
                     .into()
                 }
@@ -2151,23 +2167,88 @@ fn find_unbound_variable<'a>(
     }
 }
 
-// A flat group of FILTERs must not create a recursive expression per
-// statement. Preserve evaluation order and the small-query tree shape.
-fn combine_filters(mut conditions: Vec<Expression>) -> Option<Expression> {
-    let and = |left, right| Expression::And(Box::new(left), Box::new(right));
-    while conditions.len() > 32 {
-        let mut level = Vec::with_capacity(conditions.len().div_ceil(2));
-        let mut items = conditions.into_iter();
+fn depth_error(span: SimpleSpan, max_depth: usize) -> AlgebraBuilderError {
+    AlgebraBuilderError::new(
+        span,
+        format!("More than {max_depth} nested algebra operations"),
+    )
+}
+
+// Check the combined depth too. An inner group can already be at the
+// limit before it is used as one side of an outer operator.
+fn exceeds_depth(pattern: &QueryExpression, limit: usize) -> bool {
+    let mut pending = vec![(pattern, 0)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth > limit {
+            return true;
+        }
+        match node {
+            QueryExpression::Bgp { .. }
+            | QueryExpression::Path { .. }
+            | QueryExpression::Values { .. } => (),
+            QueryExpression::Join { left, right }
+            | QueryExpression::LeftJoin { left, right, .. }
+            | QueryExpression::Minus { left, right }
+            | QueryExpression::Union { left, right } => {
+                pending.push((left.as_ref(), depth + 1));
+                pending.push((right.as_ref(), depth + 1));
+            }
+            #[cfg(feature = "sep-0006")]
+            QueryExpression::Lateral { left, right } => {
+                pending.push((left.as_ref(), depth + 1));
+                pending.push((right.as_ref(), depth + 1));
+            }
+            QueryExpression::Extend { inner, .. } => {
+                let mut base = inner.as_ref();
+                while let QueryExpression::Extend { inner, .. } = base {
+                    base = inner;
+                }
+                pending.push((base, depth + 1));
+            }
+            QueryExpression::Filter { inner, .. }
+            | QueryExpression::Graph { inner, .. }
+            | QueryExpression::OrderBy { inner, .. }
+            | QueryExpression::Project { inner, .. }
+            | QueryExpression::Distinct { inner }
+            | QueryExpression::Reduced { inner }
+            | QueryExpression::Slice { inner, .. }
+            | QueryExpression::Group { inner, .. }
+            | QueryExpression::Service { inner, .. } => pending.push((inner.as_ref(), depth + 1)),
+        }
+    }
+    false
+}
+
+fn combine_joins(first: QueryExpression, mut rest: Vec<QueryExpression>) -> QueryExpression {
+    if rest.len() <= 32 {
+        return rest.into_iter().fold(first, new_join);
+    }
+    rest.insert(0, first);
+    combine_flat(rest, new_join).unwrap_or_default()
+}
+
+fn combine_filters(conditions: Vec<Expression>) -> Option<Expression> {
+    combine_flat(conditions, |left, right| {
+        Expression::And(Box::new(left), Box::new(right))
+    })
+}
+
+// Balance large associative groups. Preserve source order and the
+// upstream tree shape for small groups.
+fn combine_flat<T>(mut values: Vec<T>, join: impl Fn(T, T) -> T) -> Option<T> {
+    while values.len() > 32 {
+        let mut level = Vec::with_capacity(values.len().div_ceil(2));
+        let mut items = values.into_iter();
         while let Some(left) = items.next() {
             level.push(if let Some(right) = items.next() {
-                and(left, right)
+                join(left, right)
             } else {
                 left
             });
         }
-        conditions = level;
+        values = level;
     }
-    conditions.into_iter().reduce(and)
+    values.into_iter().reduce(join)
 }
 
 fn new_join(l: QueryExpression, r: QueryExpression) -> QueryExpression {

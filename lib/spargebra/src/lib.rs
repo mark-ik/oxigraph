@@ -60,8 +60,8 @@ impl SparqlParser {
         self
     }
 
-    /// Sets the maximum depth of ungrouped operator chains (default 256).
-    /// Use this to bound left-associative arithmetic and property paths.
+    /// Sets the maximum depth of recursive operator chains (default 256).
+    /// Bounds arithmetic, paths and recursive algebra such as successive OPTIONALs.
     #[inline]
     pub fn with_max_depth(mut self, limit: usize) -> Self {
         self.limits.operators = limit;
@@ -148,6 +148,7 @@ impl SparqlParser {
             self.base_iri.clone(),
             self.prefixes.clone(),
             &self.custom_aggregate_functions,
+            self.limits.operators,
         )
         .build_query(ast)
         .map_err(|e| SparqlSyntaxError::from_algebra_builder(e, query))
@@ -172,6 +173,7 @@ impl SparqlParser {
             self.base_iri.clone(),
             self.prefixes.clone(),
             &self.custom_aggregate_functions,
+            self.limits.operators,
         )
         .build_update(ast)
         .map_err(|e| SparqlSyntaxError::from_algebra_builder(e, update))

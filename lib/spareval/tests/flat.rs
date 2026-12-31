@@ -69,3 +69,18 @@ fn sequential_binds_keep_dependencies_scope_and_errors() {
     let err = SparqlParser::new().parse_query(&query).unwrap_err();
     assert!(err.message().contains("overridden"));
 }
+
+#[test]
+fn long_branches_and_tables_preserve_duplicate_solutions() {
+    let branches = std::iter::repeat_n("{ ?s <urn:p> ?v }", 320)
+        .collect::<Vec<_>>()
+        .join(" UNION ");
+    check(&branches, 640);
+    let tables = "VALUES ?v { 1 } ".repeat(320);
+    check(&format!("{tables}VALUES ?v {{ 1 1 2 }}"), 2);
+    let conditions = "FILTER(?v >= 1) ".repeat(320);
+    check(
+        &format!("VALUES ?x {{ 0 }} OPTIONAL {{ ?s <urn:p> ?v . {conditions} }}"),
+        2,
+    );
+}
