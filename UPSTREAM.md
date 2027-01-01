@@ -3,9 +3,9 @@
 ## Base and status
 
 `mark-ik/0.6` starts at upstream [b3b209d7](https://github.com/oxigraph/oxigraph/commit/b3b209d73d7d600cc34ec31e77933054c92fb540).
-This is a migration candidate, not the published family dependency.
+Use this development line with the Rudof fork based on 9c76d2b5.
 `mark-ik/0.5` remains available with its own history and patch ledger.
-Mere's standards and scale plan S12, D33 to D74 governs the migration.
+Mere's standards and scale plan S12 governs the migration.
 
 ## Differences
 
