@@ -49,6 +49,13 @@ part of it.
 | b526d18c | Local planner correction | Repeating a volatile binding in a lookup loop can give each duplicate a new UUID. Retire when the same bindings survive all estimates, including missing estimates. |
 | 6c024fd5 | Local planner correction | Hide outer bindings not projected by a subquery. Retire when BOUND under LATERAL agrees with unoptimized evaluation for both projected and hidden names. |
 
+Use the three compatible 0.11 digest requirements from upstream
+7d2dfd26. The wider Debian ranges in 073f476e (still present at
+7e6528bc) allow Cargo to select md-5 and sha1 0.11 but sha2 0.10
+in one spareval build. Those crates then disagree on the Digest trait
+for SHA256, SHA384 and SHA512. Recheck the Turnstone native build
+with both dependency series in the graph before removing this change.
+
 ## Comparing the optimizer with b3b209d7
 
 Keep the upstream actions, expected files and strict comparison unchanged.
